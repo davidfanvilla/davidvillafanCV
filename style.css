@@ -473,3 +473,7 @@ a:focus-visible {
     animation: none;
   }
 }
+
+/* Portfolio demo link */
+.project-link, .project-link:visited { color: #83edff; text-decoration: underline; text-underline-offset: .18em; }
+.project-link:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
