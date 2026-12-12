@@ -18,7 +18,7 @@
     <div class="intro__card">
       <h1>CUERPO<span>ASCII</span>3D</h1>
       <p>Tu cuerpo se convierte en código en tiempo real. Lo demás se queda como el mundo real.</p>
-      <p class="tip">Tip: muévete un poco (o sal del cuadro un momento) al inicio, así la cámara aprende el fondo y tu cuerpo desaparece por completo.</p>
+      <p class="tip">Tip: sal del cuadro un momento al inicio (o muévete de lado a lado). Así la cámara ve todo el fondo y tu cuerpo desaparece sin dejar rastro.</p>
       <button id="start" class="btn btn--big">Activar cámara</button>
       <p id="status" class="status">Todo se procesa en tu dispositivo. Nada se sube a internet.</p>
     </div>
@@ -34,6 +34,12 @@
       <label>Densidad <input id="cell" type="range" min="7" max="24" value="12"></label>
       <label>Profundidad 3D <input id="depth" type="range" min="0" max="100" value="60"></label>
       <label>Giro 3D <input id="spin" type="range" min="0" max="100" value="45"></label>
+      <label>Al terminar
+        <select id="finish">
+          <option value="invisible">Invisible</option>
+          <option value="glass">Cristal (se nota tu silueta)</option>
+        </select>
+      </label>
       <label>Paleta
         <select id="palette">
           <option value="cyan">Cian</option>
@@ -48,10 +54,19 @@
         <button id="rec" class="btn">● Grabar</button>
         <button id="full" class="btn">Pantalla completa</button>
       </div>
+      <p id="bgInfo" class="bg-info">Fondo aprendido: 0%</p>
       <p id="fps" class="fps">-- fps</p>
     </div>
   </aside>
 
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
   <script type="module" src="app.js"></script>
 </body>
 </html>
