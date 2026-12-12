@@ -90,3 +90,6 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); o
   .intro p { font-size: 13px; margin: 6px 0; }
   .btn--big { font-size: 16px; padding: 10px 22px; margin: 8px 0; }
 }
+
+.bg-info { margin: 0; font-size: 12px; color: #ffcf6b; grid-column: 1 / -1; }
+.bg-info.ok { color: #6bffb0; }
