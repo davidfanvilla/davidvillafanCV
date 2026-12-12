@@ -32,6 +32,9 @@ const ui = { bg: $("bgInfo"), dur: $("dur"), cell: $("cell"), depth: $("depth"),
 // Canvas pequeño (CPU): entrada para la segmentación y para leer el brillo
 const seg = document.createElement("canvas");
 const segCtx = seg.getContext("2d", { willReadFrequently: true });
+// Cuadro completo de la cámara, congelado en el mismo instante que se segmenta
+const frameCanvas = document.createElement("canvas");
+const frameCtx = frameCanvas.getContext("2d");
 
 // ---------- Estado ----------
 let segmenter, stream, facing = "user";
@@ -42,7 +45,7 @@ let m1 = new Float32Array(0), m2 = new Float32Array(0), m3 = new Float32Array(0)
 let maskData = new Uint8Array(0);        // R: cuerpo, G: zona a borrar, B: zona de fondo limpio
 let cellIdx = new Int32Array(0);         // celda -> índice en la máscara
 let slots = new Uint8Array(SLOTS);       // índices a CHAR_POOL
-let lastShuffle = 0, lastVideoTime = -1, framesSeen = 0, maskMax = 0;
+let lastShuffle = 0, lastVideoTime = -1, framesSeen = 0, maskMax = 0, emptyFrames = 0;
 let pivotX = 0, pivotY = 0;
 let px = new Uint8ClampedArray(0);       // píxeles del frame pequeño (brillo)
 // Desintegración: el código aparece, se sostiene y luego se deshace hasta desaparecer
@@ -188,7 +191,8 @@ const compMat = new THREE.ShaderMaterial({
       float rim = clamp(4.0 * m.g * (1.0 - m.g), 0.0, 1.0);
       col += vec3(0.9, 0.97, 1.0) * rim * glass * 0.10;
       col += uGlow * front * 0.08;                   // destello tenue donde se está deshaciendo
-      col *= 1.0 - m.r * (1.0 - k) * 0.82 * uSilOn;  // sombra bajo las letras
+      // Oscurece el cuerpo bajo las letras; se aclara en cuanto cada letra empieza a irse
+      col *= 1.0 - m.r * (1.0 - smoothstep(0.0, 0.3, k)) * 0.82 * uSilOn;
       gl_FragColor = vec4(col, 1.0);
     }`,
   uniforms: {
@@ -409,7 +413,9 @@ function initRenderer() {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   halfFloat = renderer.extensions.has("EXT_color_buffer_half_float") || renderer.extensions.has("EXT_color_buffer_float");
-  videoTex = new THREE.VideoTexture(video);
+  // Copia del cuadro que se analizó: así lo que se ve y la máscara son exactamente el mismo
+  // instante (con un VideoTexture el video va un poco adelantado y se asoman los bordes)
+  videoTex = new THREE.CanvasTexture(frameCanvas);
   videoTex.colorSpace = THREE.NoColorSpace;   // se trabaja con los valores tal cual vienen de la cámara
   videoTex.flipY = false;
   videoTex.minFilter = videoTex.magFilter = THREE.LinearFilter;
@@ -424,8 +430,11 @@ function updatePlate() {
   learnMat.uniforms.uVideo.value = videoTex;
   learnMat.uniforms.uMask.value = maskTex;
   learnMat.uniforms.uInvG.value.set(1 / G.x, 1 / G.y, 1 / G.z);
-  // Sin nadie en cuadro se aprende casi de golpe: es el momento de capturar el fondo limpio
-  learnMat.uniforms.uRate.value = maskMax < 0.25 ? 0.9 : 0.45;
+  // Sin nadie en cuadro (varios frames seguidos) se aprende casi de golpe: es el momento de
+  // capturar el fondo limpio. Con alguien, despacio: si el detector tarda un instante en verte
+  // al entrar, tu figura no se queda grabada en el fondo.
+  emptyFrames = maskMax < 0.2 ? emptyFrames + 1 : 0;
+  learnMat.uniforms.uRate.value = emptyFrames > 8 ? 0.9 : 0.3;
   if (framesSeen > WARMUP_FRAMES) pass(learnMat, plateRT);
 
   // Push: promedios cada vez más pequeños de lo que sí se conoce
@@ -498,9 +507,15 @@ function frame(now) {
   if (newFrame) {
     lastVideoTime = video.currentTime;
     framesSeen++;
+    if (frameCanvas.width !== video.videoWidth || frameCanvas.height !== video.videoHeight) {
+      frameCanvas.width = video.videoWidth; frameCanvas.height = video.videoHeight;
+      videoTex.dispose();   // nuevo tamaño: la textura se vuelve a crear en la GPU
+    }
+    frameCtx.drawImage(video, 0, 0);
+    videoTex.needsUpdate = true;
     segCtx.save();
     if (mirror) { segCtx.translate(sw, 0); segCtx.scale(-1, 1); }
-    segCtx.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, sw, sh);
+    segCtx.drawImage(frameCanvas, crop.x, crop.y, crop.w, crop.h, 0, 0, sw, sh);
     segCtx.restore();
 
     segmenter.segmentForVideo(seg, now, (res) => {
@@ -523,7 +538,7 @@ function frame(now) {
       const u = Math.min(1, Math.max(0, (m3[i] - 0.12) / 0.5));
       maskData[j] = v * 255;
       maskData[j + 1] = u * u * (3 - 2 * u) * 255;
-      maskData[j + 2] = Math.max(0, 1 - m2[i] * 3) * 255;
+      maskData[j + 2] = Math.max(0, 1 - m2[i] * 4) * 255;
       maskData[j + 3] = 255;
     }
     maskMax = mx;
@@ -605,7 +620,10 @@ function frame(now) {
   // Todo el cuerpo gira suave alrededor de su centro (se ven los costados de las letras)
   group.position.set(pivotX - W / 2, H / 2 - pivotY, 0);
   group.rotation.set(Math.sin(t * 0.43) * 0.25 * spin, Math.sin(t * 0.7) * 0.5 * spin, 0);
-  shadowPlane.position.set(0, 0, -relief * 0.8 - cell * 2);
+  // La sombra cae justo detrás de las letras y se apaga mientras se deshacen:
+  // así no quedan manchas oscuras que delaten tu figura
+  shadowPlane.position.set(0, 0, -relief * 0.45 - cell);
+  shadowPlane.material.opacity = 0.32 * Math.max(0, 1 - prog * 2.2);
   // La luz principal se mueve un poco: los reflejos corren por las letras
   keyLight.position.x = -W * 0.35 + Math.sin(t * 0.5) * W * 0.15;
   keyLight.target.position.set(pivotX - W / 2, H / 2 - pivotY, 0);
