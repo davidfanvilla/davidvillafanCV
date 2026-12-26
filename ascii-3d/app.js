@@ -7,8 +7,8 @@
 // completa con trozos reales lo que nunca se vio. Al final tu cuerpo se cambia por ese fondo.
 import * as THREE from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { CameraTracker, inv3, mul3 } from "./track.js?v=8";
-import { Backdrop, distanceTo, CELL } from "./backdrop.js?v=8";
+import { CameraTracker, inv3, mul3 } from "./track.js?v=9";
+import { Backdrop, distanceTo, CELL } from "./backdrop.js?v=9";
 import { FilesetResolver, ImageSegmenter } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
@@ -77,7 +77,7 @@ let dissolveStart = 0, bodySince = 0, goneSince = 0, skipWait = false;
 let rndA = new Float32Array(0), rndB = new Float32Array(0), rndC = new Float32Array(0);
 let kCell = new Float32Array(0);
 // Relleno de lo que nunca se vio (en un hilo aparte)
-let filler = null, fillBusy = false, fillEpoch = 0, fillLast = 0, fillSeen = 0, synthFrames = 0;
+let filler = null, fillBusy = false, fillEpoch = 0, fillLast = 0, synthFrames = 0;
 
 // ---------- WebGL ----------
 let renderer, halfFloat = false;
@@ -85,7 +85,7 @@ const quadScene = new THREE.Scene(), quadCam = new THREE.OrthographicCamera(-1, 
 const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
 quad.frustumCulled = false;
 quadScene.add(quad);
-let videoTex, maskTex, rateTex, knownTex, gainTex, softTex, offTex, toneTex;
+let videoTex, maskTex, rateTex, showTex, gainTex, softTex, offTex, toneTex;
 let plateRT, synthRT, PW = 0, PH = 0;    // fondo real guardado · relleno de lo no visto
 // Escena 3D de las letras
 const scene3 = new THREE.Scene();
@@ -188,7 +188,7 @@ const moveMat = new THREE.ShaderMaterial({
 const compMat = new THREE.ShaderMaterial({
   vertexShader: VERT, ...plain, toneMapped: false,
   fragmentShader: COMMON + /* glsl */`
-    uniform sampler2D uVideo, uMask, uPlate, uSynth, uSoft, uGain, uKnown;
+    uniform sampler2D uVideo, uMask, uPlate, uSynth, uSoft, uGain, uShow;
     uniform mat3 uF2P; uniform vec2 uPlatePx, uVideoPx, uCellK, uScreen, uTexel;
     uniform float uTime, uFade, uSil, uGlass, uHasPlate, uNoise;
     void main() {
@@ -204,15 +204,15 @@ const compMat = new THREE.ShaderMaterial({
         vec2 n = vec2(vnoise(s * vec2(36.0, 24.0) + uTime * 0.8), vnoise(s * vec2(29.0, 31.0) - uTime * 0.6)) - 0.5;
         p += n * 0.02 * uGlass * fade * m.g;
         vec4 P = sharp(uPlate, flipY(p), uPlatePx); vec4 Y = texture2D(uSynth, flipY(p));
-        // ¿Se vio de verdad este punto? El paso de lo real a lo rellenado se difumina
-        float seen = (texture2D(uKnown, p).r * 2.0 + texture2D(uKnown, p + vec2(uTexel.x, 0.0)).r + texture2D(uKnown, p - vec2(uTexel.x, 0.0)).r + texture2D(uKnown, p + vec2(0.0, uTexel.y)).r + texture2D(uKnown, p - vec2(0.0, uTexel.y)).r) / 6.0;
-        seen = smoothstep(0.5, 0.97, seen) * inside(p);
+        // ¿Aquí va lo que se vio de verdad (seen) o el relleno (made)? El paso de uno a otro se difumina
+        vec2 K = (texture2D(uShow, p).rg * 2.0 + texture2D(uShow, p + vec2(uTexel.x, 0.0)).rg + texture2D(uShow, p - vec2(uTexel.x, 0.0)).rg + texture2D(uShow, p + vec2(0.0, uTexel.y)).rg + texture2D(uShow, p - vec2(0.0, uTexel.y)).rg) / 6.0 * inside(p);
+        float seen = smoothstep(0.5, 0.97, K.r), made = smoothstep(0.03, 0.5, K.g);
         vec3 real = curve(P.rgb / max(P.a, 1e-3), uCurve) * gain, guess = curve(S.rgb * (1.0 - Y.a) + Y.rgb, uCurve) * gain;
         // Zona a cambiar: el cuerpo; alrededor, si el fondo de ahí es conocido, una franja ancha que se va
         // perdiendo poco a poco (así no hay un borde con tu forma); y cerca, todo lo que no coincida con el
-        // fondo: cabello suelto, lentes, algo en la mano.
+        // fondo: cabello suelto, lentes, algo en la mano. El relleno se queda fijo aunque te balancees.
         float diff = smoothstep(0.035, 0.08, max3(abs(live - real)));
-        float zone = max(m.g, seen * max(smoothstep(0.50, 0.86, m.a), smoothstep(0.42, 0.58, m.a) * diff));
+        float zone = max(max(m.g, made * smoothstep(0.35, 0.55, m.a)), seen * max(smoothstep(0.50, 0.86, m.a), smoothstep(0.42, 0.58, m.a) * diff));
         // Tu sombra en la pared también te delata: oscurece los tres colores por igual, y así se reconoce
         if (seen > 0.0 && zone < 1.0) {
           vec3 a = live, b = real;
@@ -235,7 +235,7 @@ const compMat = new THREE.ShaderMaterial({
       gl_FragColor = vec4(col, 1.0);
     }`,
   uniforms: {
-    ...sharedU(), ...U({ uVideo: null, uMask: null, uPlate: null, uSynth: null, uSoft: null, uGain: null, uKnown: null, uTexel: new THREE.Vector2(1, 1), uF2P: new THREE.Matrix3(),
+    ...sharedU(), ...U({ uVideo: null, uMask: null, uPlate: null, uSynth: null, uSoft: null, uGain: null, uShow: null, uTexel: new THREE.Vector2(1, 1), uF2P: new THREE.Matrix3(),
       uPlatePx: new THREE.Vector2(1, 1), uVideoPx: new THREE.Vector2(1, 1), uCellK: new THREE.Vector2(1, 1), uScreen: new THREE.Vector2(1, 1), uTime: 0, uFade: 0, uSil: 1, uGlass: 0, uHasPlate: 0, uNoise: 0.01 }),
   },
 });
@@ -376,11 +376,11 @@ function layoutPlate() {
   tracker = new CameraTracker(sw, sh);
   backdrop = new Backdrop(sw, sh, { x: -mx * sw / fw, y: -my * sh / fh, w: PW * sw / fw, h: PH * sh / fh });
   const { tw, th, gw, gh } = backdrop;
-  [plateRT, synthRT, rateTex, knownTex, gainTex, softTex, offTex, toneTex].forEach((t) => t?.dispose());
+  [plateRT, synthRT, rateTex, showTex, gainTex, softTex, offTex, toneTex].forEach((t) => t?.dispose());
   plateRT = makeRT(PW, PH, halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType);
   synthRT = makeRT(PW, PH, THREE.UnsignedByteType);
   rateTex = dataTex(backdrop.rate, tw, th, THREE.RedFormat, THREE.UnsignedByteType, true);
-  knownTex = dataTex(backdrop.known, tw, th, THREE.RedFormat, THREE.UnsignedByteType, true);
+  showTex = dataTex(backdrop.show, tw, th, THREE.RGFormat, THREE.UnsignedByteType, true);
   gainTex = dataTex(new Uint16Array(gw * gh * 4), gw, gh, THREE.RGBAFormat, THREE.HalfFloatType, true);
   softTex = dataTex(new Uint16Array(gw * gh * 4), gw, gh, THREE.RGBAFormat, THREE.HalfFloatType, true);
   offTex = dataTex(new Float32Array(tw * th * 4), tw, th, THREE.RGBAFormat, THREE.FloatType, false);
@@ -397,7 +397,7 @@ function clearPlate() {
   renderer.setClearColor(0x000000, 0);
   for (const rt of [plateRT, synthRT]) { rt.scissorTest = false; renderer.setRenderTarget(rt); renderer.clear(); }
   renderer.setRenderTarget(null);
-  badFrames = 0; fillEpoch++; fillBusy = false; fillSeen = 0; synthFrames = 0;
+  badFrames = 0; fillEpoch++; fillBusy = false; synthFrames = 0;
 }
 
 function layoutGrid() {
@@ -497,7 +497,7 @@ function updatePlate() {
   setMat(learnMat.uniforms.uP2F, P2F); setMat(compMat.uniforms.uF2P, inv3(P2F));
   uploadGrid(gainTex, backdrop.gain, 1, backdrop.flow, 0, seg.width); uploadGrid(softTex, backdrop.soft, 1 / 255, backdrop.flow, 1, seg.height);
   for (const m of videoMats) m.uniforms.uCurve.value = backdrop.curve;
-  knownTex.image.data = backdrop.known; knownTex.needsUpdate = true;
+  showTex.image.data = backdrop.show; showTex.needsUpdate = true;
   if (learn) {
     rateTex.needsUpdate = true;
     learnMat.uniforms.uVideo.value = videoTex; learnMat.uniforms.uRate.value = rateTex; learnMat.uniforms.uGain.value = gainTex; learnMat.uniforms.uSoft.value = softTex;
@@ -539,12 +539,12 @@ function recenter() {
 function startFiller() {
   if (filler) return;
   try {
-    filler = new Worker(new URL("./fill.js?v=8", import.meta.url), { type: "module" });
+    filler = new Worker(new URL("./fill.js?v=9", import.meta.url), { type: "module" });
     filler.onerror = (e) => { console.warn("Relleno no disponible", e.message); filler = null; };
     filler.onmessage = ({ data }) => {
       if (data.id !== fillEpoch) return;
       fillBusy = false;
-      if (!data.x) return;
+      if (!data.x) { backdrop.got0 = backdrop.got; return; }   // no había de dónde copiar
       finishFill();                                        // si el anterior seguía entrando, se termina primero
       backdrop.applyFill(data, offTex.image.data, toneTex.image.data);
       offTex.needsUpdate = toneTex.needsUpdate = true; synthFrames = 18;
@@ -553,12 +553,15 @@ function startFiller() {
 }
 function requestFill(now) {
   if (!filler || fillBusy || !dissolveStart || framesSeen <= WARMUP_FRAMES + 20 || now - fillLast < 700) return;
-  // Falta rellenar algo detrás del cuerpo, o ya se conoce bastante más que la última vez y conviene rehacerlo
-  const redo = backdrop.seenBody < 0.985 && backdrop.seenBody - fillSeen > (dissolveProgress(now) > 1 ? 0.3 : 0.15);
+  // Falta rellenar algo detrás del cuerpo, o ya se vio de verdad parte de lo rellenado y conviene rehacerlo: con
+  // cualquier cosa nueva mientras tu cuerpo todavía lo tapa, y cuando ya se ve el fondo solo si cambia mucho
+  const part = dissolveProgress(now) / (1 + FADE_WIN), more = backdrop.got - backdrop.got0;
+  const redo = more > (part < 0.45 ? 0.01 : part < 0.9 ? 0.05 : 0.25) || (backdrop.got > 0.97 && more > 0.01);
   if (backdrop.missing < 0.004 && !redo) return;
-  const job = backdrop.fillJob(tracker.out, redo); if (!job || job.miss < 20) return;
-  fillBusy = true; fillLast = now; fillSeen = backdrop.seenBody;
-  filler.postMessage({ id: fillEpoch, ...job }, [job.rgb.buffer, job.known.buffer, job.want.buffer, job.clear.buffer]);
+  const job = backdrop.fillJob(tracker.out, redo); fillLast = now;
+  if (!job || job.miss < 20) { if (redo) backdrop.uncover(); return; }
+  fillBusy = true;
+  filler.postMessage({ id: fillEpoch, redo, ...job }, [job.rgb.buffer, job.known.buffer, job.want.buffer, job.clear.buffer]);
 }
 
 // Grano de la cámara: se mide en un trozo liso del fondo para que lo reemplazado se vea igual de "vivo"
@@ -664,7 +667,7 @@ function frame(now) {
     // El modelo casi siempre ve "algo" pequeño en los muebles: se decide por cuánto ocupa y qué tan seguro está
     person = mid > mask.length * 0.025 && sure > mask.length * 0.005;
     nobody = mid < mask.length * 0.02 && sure < mask.length * 0.001;
-    if (nobody) { distNow.fill(99); distHold.fill(NEAR); }       // lo que quede son falsos positivos
+    if (nobody) { distNow.fill(99); for (let i = 0; i < distHold.length; i++) distHold[i] = Math.min(NEAR, distHold[i] + 6); }   // lo que quede son falsos positivos
     else { distanceTo(mask, 0.35, distNow, sw, sh); distanceTo(hold, 0.35, distHold, sw, sh, NEAR); }
     for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
       const d = distNow[i], z = d <= 3 ? 1 : d >= 6 ? 0 : (6 - d) / 3;
@@ -760,7 +763,7 @@ function frame(now) {
   // 3) Pantalla: la cámara (con el fondo real donde estás tú) y encima las letras 3D
   const u = compMat.uniforms;
   u.uVideo.value = videoTex; u.uMask.value = maskTex; u.uPlate.value = plateRT.texture; u.uSynth.value = synthRT.texture;
-  u.uSoft.value = softTex; u.uGain.value = gainTex; u.uKnown.value = knownTex;
+  u.uSoft.value = softTex; u.uGain.value = gainTex; u.uShow.value = showTex;
   u.uTime.value = t; u.uFade.value = bodyFade; u.uSil.value = finished ? 0 : 1;
   u.uGlass.value = ui.finish.value === "glass" ? 1 : 0;
   u.uHasPlate.value = framesSeen > WARMUP_FRAMES ? 1 : 0;

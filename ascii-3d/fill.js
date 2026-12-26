@@ -10,30 +10,48 @@
 const NONE = -1;
 const TOP = 220;                   // diferencia máxima: más que esto ya es "no se parece"
 const INF = 1e7;
+const EDGE = 13;                   // hasta dónde puede alejarse el corte del borde del cuerpo (px, a la mitad de tamaño)
+const LOSE = 8, JOIN = 5;          // lo que cuesta tapar cada punto real · cuánto más se nota una unión con lo real que entre dos copias
+const PLAIN = 240;                 // … y desde qué diferencia ya da igual: un corte que se ve, se ve
+const CLEAN = 26;                  // lo que se vio al menos a esta distancia de la persona no tiene nada de ella (px)
+const SOIL = 0.4;                  // cuánto se evita copiar de lo que se vio más cerca
 const STEP = [[-1, 0], [1, 0], [0, -1], [0, 1]], BACK = [1, 0, 3, 2];
 
-// rgb: Float32Array (3 por píxel, 0..255) · known: 1 = ya tiene contenido · want: 1 = hay que rellenar
-// clear: a qué distancia de la persona se vio cada punto (0 = no copiar de ahí). Sin él, se copia de todo lo conocido
+// rgb: Float32Array (3 por píxel, 0..255) · known: 1 = ya tiene contenido
+// want: 1 = hay que rellenar, 2 = también, pero está fuera del cuadro
+// clear: a qué distancia de la persona se vio cada punto (0 = no es fondo visto de verdad)
+// Devuelve de dónde copiar (x, y), cuánto cambiar el tono y cover: 1 = aquí se enseña el relleno (el hueco y lo que
+// conviene tapar alrededor)
 export function inpaint(rgb, known, want, W, H, clear = null) {
-  const from = clear ? sources(rgb, known, clear, W, H) : known;
+  const from = clear ? sources(rgb, known, clear, W, H) : known.map((v) => v * CLEAN), real = clear || known;
   // 1) A la mitad de tamaño: qué corrimientos usar y dónde van las costuras
-  const big = level({ w: W, h: H, rgb, known, want, from }), small = level(shrink(big));
+  const big = level({ w: W, h: H, rgb, known, want, from, real }), small = level(shrink(big));
   if (!big.nodes.length || !small.nodes.length) return null;
   const shifts = candidates(small); if (!shifts.length) return null;
   const a = cutSeams(small, shifts, null, 3); if (!a) return null;
 
-  // 2) A tamaño completo: afinar cada corrimiento un píxel y volver a trazar las costuras cerca de las de antes
-  const used = [...new Set(a)].filter((l) => l >= 0), id = new Map(used.map((l, i) => [l, i]));
-  const start = new Int16Array(big.nodes.length).fill(NONE);
+  // 2) El borde del hueco tiene la forma del cuerpo y eso delata la figura. Se deja que el corte se aleje de ahí y
+  //    pase por donde menos se note, aunque tape un poco de lo que sí se vio (media silla, la esquina de un cuadro)
+  const used = [...new Set(a)].filter((l) => l >= 0), id = new Map(used.map((l, i) => [l, i])), KEEP = used.length;
+  const loose = level({ ...small, open: around(small, EDGE) }), first = new Int16Array(loose.nodes.length);
+  for (let k = 0; k < first.length; k++) { const c = small.node[loose.nodes[k]]; first[k] = c < 0 ? KEEP : a[c] < 0 ? NONE : id.get(a[c]); }
+  const wide = cutSeams(loose, [...used.map((l) => shifts[l]), [0, 0]], first, 2, EDGE + 1, KEEP, LOSE); if (!wide) return null;
+
+  // 3) A tamaño completo: afinar cada corrimiento un píxel y volver a trazar las costuras cerca de las de antes
+  const open = new Uint8Array(W * H), gone = new Uint8Array(small.w * small.h);
+  for (let k = 0; k < wide.length; k++) if (wide[k] !== KEEP) gone[loose.nodes[k]] = 1;
+  const near = around({ ...loose, known: gone.map((v) => 1 - v), want: gone, real: loose.real }, 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const o = y * W + x, c = Math.min(small.h - 1, y >> 1) * small.w + Math.min(small.w - 1, x >> 1); if (known[o] && big.real[o] && (near[c] || gone[c])) open[o] = 1; }
+  const full = level({ ...big, open }), start = new Int16Array(full.nodes.length).fill(NONE);
   for (let k = 0; k < start.length; k++) {
-    const x = Math.min(small.w - 1, big.px[k] >> 1), y = Math.min(small.h - 1, big.py[k] >> 1); let n = -1;
-    for (let r = 0; r < 4 && n < 0; r++) for (let j = -r; j <= r && n < 0; j++) for (let i = -r; i <= r; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= small.w || Y >= small.h) continue; const c = small.node[Y * small.w + X]; if (c >= 0 && a[c] >= 0) { n = c; break; } }
-    if (n >= 0) start[k] = id.get(a[n]);
+    const x = Math.min(small.w - 1, full.px[k] >> 1), y = Math.min(small.h - 1, full.py[k] >> 1), real = known[full.nodes[k]]; let n = -1;
+    for (let r = 0; r < 4 && n < 0; r++) for (let j = -r; j <= r && n < 0; j++) for (let i = -r; i <= r; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= small.w || Y >= small.h) continue; const c = loose.node[Y * small.w + X]; if (c >= 0 && wide[c] >= 0 && (real || wide[c] !== KEEP)) { n = c; break; } }
+    start[k] = n >= 0 ? wide[n] : real ? KEEP : NONE;
   }
-  const fine = refine(big, used.map((l) => [shifts[l][0] * 2, shifts[l][1] * 2]), start), b = cutSeams(big, fine, start, 1); if (!b) return null;
-  const x = new Int16Array(W * H).fill(NONE), y = new Int16Array(W * H);
-  for (let k = 0; k < b.length; k++) if (b[k] >= 0) { x[big.nodes[k]] = big.px[k] + fine[b[k]][0]; y[big.nodes[k]] = big.py[k] + fine[b[k]][1]; }
-  const tone = matchTones(rgb, known, want, x, y, W, H);
+  const fine = refine(full, used.map((l) => [shifts[l][0] * 2, shifts[l][1] * 2]), start), b = cutSeams(full, [...fine, [0, 0]], start, 1, 5, KEEP, LOSE / 2); if (!b) return null;
+  const x = new Int16Array(W * H).fill(NONE), y = new Int16Array(W * H), cover = new Uint8Array(W * H); known = known.slice();
+  for (let k = 0; k < b.length; k++) if (b[k] >= 0 && b[k] !== KEEP) { const o = full.nodes[k]; x[o] = full.px[k] + fine[b[k]][0]; y[o] = full.py[k] + fine[b[k]][1]; cover[o] = 1; known[o] = 0; }
+  const tone = matchTones(rgb, known, x, y, W, H);
   // Se encima un par de píxeles sobre lo conocido: así la unión se difumina en vez de verse como un corte
   for (let r = 0; r < 2; r++) {
     const add = [];
@@ -43,25 +61,42 @@ export function inpaint(rgb, known, want, W, H, clear = null) {
     }
     for (let k = 0; k < add.length; k += 4) { const [o, p, sx, sy] = [add[k], add[k + 1], add[k + 2], add[k + 3]]; x[o] = sx; y[o] = sy; for (let c = 0; c < 3; c++) tone[o * 3 + c] = tone[p * 3 + c]; }
   }
-  return { x, y, tone };
+  return { x, y, tone, cover };
 }
 
-// De dónde se puede copiar. Lo que se vio pegado a la persona puede ser su cabello, sus lentes o lo que lleva en la
-// mano: de ahí solo sirve lo liso (la pared)
+// De dónde se puede copiar: 0 = de aquí no, 1..CLEAN = qué tan lejos de la persona se vio. Lo que se vio pegado a
+// ella puede ser su cabello, sus lentes o lo que lleva en la mano: de ahí solo sirve lo liso (la pared)
 function sources(rgb, known, clear, w, h) {
-  const en = detail(rgb, known, w, h), out = new Uint8Array(w * h); let all = 0, n = 0;
-  for (let i = 0; i < out.length; i++) if (known[i] && clear[i]) { all++; if (clear[i] >= 26 || en[i] < 3) { out[i] = 1; n++; } }
-  if (n < all * 0.15) for (let i = 0; i < out.length; i++) out[i] = known[i] && clear[i] ? 1 : 0;
+  const en = detail(rgb, known, w, h), out = new Uint8Array(w * h), lone = loners(en, clear, w, h); let all = 0, n = 0;
+  for (let i = 0; i < out.length; i++) if (known[i] && clear[i]) { all++; if ((clear[i] >= CLEAN && !lone[i]) || en[i] < 3) { out[i] = Math.min(CLEAN, clear[i]); n++; } }
+  if (n < all * 0.15) for (let i = 0; i < out.length; i++) out[i] = known[i] ? Math.min(CLEAN, clear[i]) : 0;
+  return out;
+}
+
+// Cosas pequeñas y sueltas junto a la persona (los lentes que lleva en la mano, un reloj detrás): no se copian
+function loners(en, clear, w, h) {
+  const out = new Uint8Array(w * h), seen = new Uint8Array(w * h), max = w * h * 0.012;
+  for (let s = 0; s < seen.length; s++) {
+    if (seen[s] || en[s] < 3) continue;
+    const all = [s]; let edge = false, near = 255; seen[s] = 1;
+    for (let q = 0; q < all.length; q++) {
+      const x = all[q] % w, y = (all[q] / w) | 0; if (!x || !y || x === w - 1 || y === h - 1) edge = true; near = Math.min(near, clear[all[q]]);
+      for (let j = Math.max(0, y - 1); j <= Math.min(h - 1, y + 1); j++) for (let i = Math.max(0, x - 1); i <= Math.min(w - 1, x + 1); i++) { const t = j * w + i; if (!seen[t] && en[t] >= 3) { seen[t] = 1; all.push(t); } }
+    }
+    if (!edge && near < 40 && all.length < max) for (const t of all) out[t] = 1;
+  }
   return out;
 }
 
 // Prepara una escala: rasgos para comparar (color y bordes), nodos del hueco y lo conocido que los rodea
-function level({ w, h, rgb, known, want, from }) {
+// open: 1 = se conoce, pero se puede tapar
+function level({ w, h, rgb, known, want, from, real, open = null }) {
   const n = w * h, F = new Float32Array(n * 5), lum = new Float32Array(n), src = new Uint8Array(n), node = new Int32Array(n).fill(-1), nodes = [];
   for (let i = 0; i < n; i++) { const r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2]; F[i * 5] = r * 0.5; F[i * 5 + 1] = g * 0.5; F[i * 5 + 2] = b * 0.5; lum[i] = r * 0.3 + g * 0.59 + b * 0.11; }
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const i = y * w + x;
-    if (!known[i]) { if (want[i]) { node[i] = nodes.length; nodes.push(i); } continue; }
+    if (known[i] ? open && open[i] : want[i]) { node[i] = nodes.length; nodes.push(i); }
+    if (!known[i]) continue;
     const a = x > 0 && known[i - 1] ? i - 1 : i, b = x < w - 1 && known[i + 1] ? i + 1 : i, c = y > 0 && known[i - w] ? i - w : i, d = y < h - 1 && known[i + w] ? i + w : i;
     F[i * 5 + 3] = (lum[b] - lum[a]) / Math.max(1, b - a) * 2.4; F[i * 5 + 4] = (lum[d] - lum[c]) / Math.max(1, (d - c) / w) * 2.4;
     src[i] = from[i] && x > 0 && y > 0 && x < w - 1 && y < h - 1 ? 1 : 0;
@@ -70,23 +105,32 @@ function level({ w, h, rgb, known, want, from }) {
   for (let k = 0; k < m; k++) {
     const x = px[k] = nodes[k] % w, y = py[k] = (nodes[k] / w) | 0;
     for (let q = 0; q < 4; q++) { const X = x + STEP[q][0], Y = y + STEP[q][1]; if (X >= 0 && Y >= 0 && X < w && Y < h) nb[k * 4 + q] = node[Y * w + X]; }
-    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= w || Y >= h || !known[Y * w + X]) continue; cp.push(Y * w + X); ck.push(k); cw.push(i * i + j * j <= 1 ? 1 : 0.35); }
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) { const X = x + i, Y = y + j; if (X < 0 || Y < 0 || X >= w || Y >= h || !known[Y * w + X] || (open && open[Y * w + X])) continue; cp.push(Y * w + X); ck.push(k); cw.push(i * i + j * j <= 1 ? 1 : 0.35); }
   }
   // Nivel de detalle: en una pared lisa no hay que inventar objetos
-  const en = detail(rgb, known, w, h), ref = Float32Array.from(en), hole = new Uint8Array(n); for (const i of nodes) hole[i] = 1;
+  const en = detail(rgb, known, w, h), ref = Float32Array.from(en), hole = new Uint8Array(n); for (const i of nodes) if (!known[i]) hole[i] = 1;
   seedRows(ref, known, hole, w, h, 1);
-  return { w, h, rgb, known, want, from, F, lum, src, node, nodes, px, py, nb, cp, ck, cw, en, ref };
+  return { w, h, rgb, known, want, from, real, F, lum, src, node, nodes, px, py, nb, cp, ck, cw, en, ref };
 }
 const differ = (F, a, b) => { a *= 5; b *= 5; const v = Math.abs(F[a] - F[b]) + Math.abs(F[a + 1] - F[b + 1]) + Math.abs(F[a + 2] - F[b + 2]) + Math.abs(F[a + 3] - F[b + 3]) + Math.abs(F[a + 4] - F[b + 4]); return v < TOP ? v : TOP; };
 const fits = (L, x, y, dx, dy) => { const X = x + dx, Y = y + dy; return X >= 0 && Y >= 0 && X < L.w && Y < L.h && L.src[Y * L.w + X] === 1; };
 
+// Lo que se conoce a menos de r pasos del hueco que deja el cuerpo
+function around({ w, h, known, want, real }, r) {
+  const out = new Uint8Array(w * h); let front = [];
+  for (let i = 0; i < out.length; i++) if (!known[i] && want[i] & 1) front.push(i);
+  for (let t = 0; t < r; t++) { const next = []; for (const i of front) for (let q = 0; q < 4; q++) { const x = i % w + STEP[q][0], y = ((i / w) | 0) + STEP[q][1], j = y * w + x; if (x < 0 || y < 0 || x >= w || y >= h || !known[j] || !real[j] || out[j]) continue; out[j] = 1; next.push(j); } front = next; }
+  return out;
+}
+
 // ---------- Corrimientos que vale la pena probar ----------
 function candidates(L) {
-  const { w, h, F, px, py, cp, ck, cw } = L, out = [], had = new Set();
+  const { w, h, F, want, nodes, px, py, cp, ck, cw } = L, out = [], had = new Set();
   const add = (dx, dy) => { const k = dx * 4096 + dy; if (had.has(k) || Math.abs(dx) + Math.abs(dy) < 2) return; had.add(k); out.push([dx, dy]); };
   // a) Los que continúan lo que rodea al hueco. Se eligen de uno en uno: cada vez, el que explica más borde
-  //    de lo que aún falta por explicar
-  const all = [], edge = cp.map((_, c) => c).filter((c) => cw[c] === 1), every = Math.max(1, Math.round(edge.length / 260)), B = edge.filter((_, i) => i % every === 0), nb = B.length, my = Math.round(h * 0.22);
+  //    de lo que aún falta por explicar. Casi todas las muestras son del borde que se ve
+  const edge = cp.map((_, c) => c).filter((c) => cw[c] === 1), some = (e, n) => { const every = Math.max(1, Math.round(e.length / n)); return e.filter((_, i) => i % every === 0); }, off = (c) => want[nodes[ck[c]]] === 2;
+  const all = [], B = [...some(edge.filter((c) => !off(c)), 200), ...some(edge.filter(off), 60)], nb = B.length, my = Math.round(h * 0.22);
   for (let dy = -my; dy <= my; dy++) for (let dx = 4 - w; dx < w - 3; dx += dy ? 2 : 1) {
     const e = new Uint8Array(nb); let good = 0;
     for (let q = 0; q < nb; q++) {
@@ -138,9 +182,9 @@ function repeats(L, add) {
 
 // Al pasar a tamaño completo cada corrimiento puede quedar un píxel desviado: se elige el que mejor empata
 function refine(L, shifts, lab) {
-  const { w, F, nodes, px, py, nb, cp, ck } = L, m = nodes.length, by = shifts.map(() => []), rim = shifts.map(() => []), out = shifts.map((s) => s.slice());
-  for (let c = 0; c < cp.length; c++) if (lab[ck[c]] >= 0) by[lab[ck[c]]].push(cp[c]);
-  for (let k = 0; k < m; k++) if (lab[k] >= 0) for (let q = 0; q < 4; q++) { const r = nb[k * 4 + q]; if (r >= 0 && lab[r] >= 0 && lab[r] !== lab[k]) rim[lab[k]].push(r); }
+  const { w, F, nodes, px, py, nb, cp, ck } = L, m = nodes.length, K = shifts.length, by = shifts.map(() => []), rim = shifts.map(() => []), out = shifts.map((s) => s.slice());
+  for (let c = 0; c < cp.length; c++) { const l = lab[ck[c]]; if (l >= 0 && l < K) by[l].push(cp[c]); }
+  for (let k = 0; k < m; k++) { const l = lab[k]; if (l >= 0 && l < K) for (let q = 0; q < 4; q++) { const r = nb[k * 4 + q]; if (r < 0 || lab[r] < 0 || lab[r] === l) continue; if (lab[r] === K) by[l].push(nodes[r]); else rim[l].push(r); } }   // K: lo real, tal cual
   for (let round = 0; round < 2; round++) for (let l = 0; l < shifts.length; l++) {
     let best = Infinity, pick = out[l];
     for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
@@ -156,25 +200,35 @@ function refine(L, shifts, lab) {
 
 // ---------- Costuras: corte de grafo (expansión alfa) ----------
 // start: de qué trozo parte cada nodo; entonces cada trozo solo puede crecer unos píxeles alrededor de donde ya está
-function cutSeams(L, shifts, start, rounds) {
-  const { w, h, F, nodes, px, py, nb, cp, ck, cw, en, ref } = L, m = nodes.length, K = shifts.length, un = new Float32Array(m * K).fill(INF), ok = new Uint8Array(m * K), off = shifts.map(([dx, dy]) => dy * w + dx);
+// keep: el trozo que deja lo real como está · lose: lo que cuesta tapar cada punto real
+function cutSeams(L, shifts, start, rounds, reach = 5, keep = NONE, lose = 0) {
+  const { w, h, F, known, want, from, nodes, px, py, nb, cp, ck, cw, en, ref } = L, m = nodes.length, K = shifts.length, un = new Float32Array(m * K).fill(INF), ok = new Uint8Array(m * K), off = shifts.map(([dx, dy]) => dy * w + dx);
   const near = start && shifts.map((_, l) => {              // zona permitida de cada trozo
-    const a = new Uint8Array(m); let front = []; for (let k = 0; k < m; k++) if (start[k] === l) { a[k] = 1; front.push(k); }
-    for (let r = 0; r < 5; r++) { const next = []; for (const k of front) for (let q = 0; q < 4; q++) { const j = nb[k * 4 + q]; if (j >= 0 && !a[j]) { a[j] = 1; next.push(j); } } front = next; }
+    const a = new Uint8Array(m); let front = []; for (let k = 0; k < m; k++) if (start[k] === l) { a[k] = 1; if (want[nodes[k]] !== 2) front.push(k); }   // lo de fuera del cuadro no entra
+    for (let r = 0; r < reach; r++) { const next = []; for (const k of front) for (let q = 0; q < 4; q++) { const j = nb[k * 4 + q]; if (j >= 0 && !a[j]) { a[j] = 1; next.push(j); } } front = next; }
     return a;
   });
   for (let l = 0; l < K; l++) {
+    if (l === keep) { for (let k = 0; k < m; k++) if (known[nodes[k]]) { ok[k * K + l] = 1; un[k * K + l] = 0; } continue; }
     // Copiar de la misma altura: la mesa sigue derecha y las sillas quedan en el piso. De otra altura, solo si hace falta
     const [dx, dy] = shifts[l], o = off[l], tall = 24 * (1 - Math.exp(-Math.abs(dy) / h * 12));
-    for (let k = 0; k < m; k++) if (fits(L, px[k], py[k], dx, dy)) { ok[k * K + l] = 1; if (!near || near[l][k]) un[k * K + l] = tall + Math.max(0, en[nodes[k] + o] - ref[nodes[k]] - 4); }
+    for (let k = 0; k < m; k++) if (fits(L, px[k], py[k], dx, dy)) { ok[k * K + l] = 1; if (!near || near[l][k]) un[k * K + l] = (known[nodes[k]] ? tall / 4 + lose : tall) + Math.max(0, en[nodes[k] + o] - ref[nodes[k]] - 4) + (CLEAN - from[nodes[k] + o]) * SOIL; }
     for (let c = 0; c < cp.length; c++) { const i = ck[c] * K + l, p = cp[c]; if (un[i] < INF) un[i] += cw[c] * (fits(L, p % w, (p / w) | 0, dx, dy) ? differ(F, p, p + o) : TOP); }
   }
+  // Lo que queda fuera del cuadro cuenta poco: que no estropee lo que sí se ve
+  const nw = new Float32Array(m); for (let k = 0; k < m; k++) { nw[k] = want[nodes[k]] === 2 ? 0.2 : 1; if (nw[k] < 1) for (let l = 0; l < K; l++) if (un[k * K + l] < INF) un[k * K + l] *= nw[k]; }
   // Partida: lo que mejor encaja en cada punto, o lo que ya había
   const lab = new Int16Array(m).fill(NONE); let some = false;
   for (let k = 0; k < m; k++) { let b = INF; if (start && start[k] >= 0 && un[k * K + start[k]] < INF) lab[k] = start[k]; else for (let l = 0; l < K; l++) if (un[k * K + l] < b) { b = un[k * K + l]; lab[k] = l; } if (lab[k] >= 0) some = true; }
   if (!some) return null;
   // Cuánto se nota la costura entre los nodos k y r si uno usa el trozo a y el otro el b
-  const seam = (k, r, a, b) => (a === b ? 0 : 6 + (ok[k * K + a] && ok[k * K + b] ? differ(F, nodes[k] + off[a], nodes[k] + off[b]) : TOP) + (ok[r * K + a] && ok[r * K + b] ? differ(F, nodes[r] + off[a], nodes[r] + off[b]) : TOP));
+  const seam = (k, r, a, b) => {
+    if (a === b) return 0;
+    const g = Math.min(nw[k], nw[r]);
+    const p = ok[k * K + a] && ok[k * K + b] ? differ(F, nodes[k] + off[a], nodes[k] + off[b]) : NONE, q = ok[r * K + a] && ok[r * K + b] ? differ(F, nodes[r] + off[a], nodes[r] + off[b]) : NONE;
+    if (a === keep || b === keep) return g * (6 + JOIN * Math.min(PLAIN, p < 0 ? (q < 0 ? 2 * TOP : 2 * q) : q < 0 ? 2 * p : p + q));   // entre lo real y la copia se nota más; detrás del cuerpo no se sabe qué había
+    return g * (6 + (p < 0 ? TOP : p) + (q < 0 ? TOP : q));
+  };
   const cap = new Float32Array(m * 4), tr = new Float32Array(m), dist = new Int32Array(m), cur = new Uint8Array(m), queue = new Int32Array(m), path = new Int32Array(m + 1), EPS = 1e-3;
   // ¿Qué nodos conviene pasar al trozo "al"? Es un corte mínimo: se resuelve con flujo máximo
   const expand = (al) => {
@@ -214,9 +268,9 @@ function cutSeams(L, shifts, start, rounds) {
 // Iguala el tono de cada trozo copiado con lo que tiene al lado (Poisson: conserva el detalle de la
 // copia y reparte la diferencia). Si la diferencia es grande es un borde de verdad y se respeta:
 // así el color de un objeto no se derrama sobre la pared.
-function matchTones(img, known, want, X, Y, w, h) {
+function matchTones(img, known, X, Y, w, h) {
   const n = w * h, hole = [], idx = new Int32Array(n).fill(-1), TH = 26;
-  for (let i = 0; i < n; i++) if (want[i] && !known[i] && X[i] !== NONE) { idx[i] = hole.length; hole.push(i); }
+  for (let i = 0; i < n; i++) if (!known[i] && X[i] !== NONE) { idx[i] = hole.length; hole.push(i); }
   const m = hole.length, nb = new Int32Array(m * 4).fill(-1), df = new Float32Array(m * 12), t = new Float32Array(m * 3);
   const at = (i) => (idx[i] >= 0 ? Y[i] * w + X[i] : i);                      // de dónde sale el color de i
   const step = [[-1, 0], [1, 0], [0, -1], [0, 1]];
@@ -287,23 +341,22 @@ function detail(img, known, w, h) {
 }
 
 function shrink(L) {
-  const w = L.w >> 1, h = L.h >> 1, rgb = new Float32Array(w * h * 3), known = new Uint8Array(w * h), want = new Uint8Array(w * h), from = new Uint8Array(w * h);
+  const w = L.w >> 1, h = L.h >> 1, rgb = new Float32Array(w * h * 3), known = new Uint8Array(w * h), want = new Uint8Array(w * h), from = new Uint8Array(w * h), real = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let r = 0, g = 0, b = 0, k = 0, q = 0, f = 0;
+    let r = 0, g = 0, b = 0, k = 0, q = 0, f = 0, e = 0, z = 0;
     for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
-      const s = (2 * y + j) * L.w + 2 * x + i; q |= L.want[s]; f += L.from[s];
+      const s = (2 * y + j) * L.w + 2 * x + i; q |= L.want[s]; if (L.from[s]) { f++; e += L.from[s]; } if (L.real[s]) z++;
       if (L.known[s]) { r += L.rgb[s * 3]; g += L.rgb[s * 3 + 1]; b += L.rgb[s * 3 + 2]; k++; }
     }
-    const o = y * w + x; want[o] = q; from[o] = f >= 3 ? 1 : 0;
+    const o = y * w + x; want[o] = q; from[o] = f >= 3 ? e / f : 0; real[o] = z >= 3 ? 1 : 0;
     if (k >= 3) { known[o] = 1; rgb[o * 3] = r / k; rgb[o * 3 + 1] = g / k; rgb[o * 3 + 2] = b / k; }
   }
-  return { w, h, rgb, known, want, from };
+  return { w, h, rgb, known, want, from, real };
 }
 // ---------- Web Worker ----------
 if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
   self.onmessage = ({ data }) => {
-    const { id, x0, y0, w, h, rgb, known, want, clear } = data;
-    const r = inpaint(rgb, known, want, w, h, clear);
-    self.postMessage({ id, x0, y0, w, h, x: r && r.x, y: r && r.y, tone: r && r.tone });
+    const { id, redo, x0, y0, w, h, rgb, known, want, clear } = data;
+    self.postMessage({ id, redo, x0, y0, w, h, ...inpaint(rgb, known, want, w, h, clear) });
   };
 }

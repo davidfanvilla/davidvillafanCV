@@ -5,7 +5,7 @@
 // Coordenadas: "cuadro" = imagen pequeña de la cámara (w x h px); "lienzo" = el mundo quieto, más grande
 // que el cuadro. H lleva lienzo → cuadro. JavaScript puro, se puede probar en Node.
 
-import { inv3, mul3 } from "./track.js?v=8";
+import { inv3, mul3 } from "./track.js?v=9";
 
 export const CELL = 8;                      // celdas de luz: 8 px
 const SEEN = 0.88;                          // confianza a partir de la cual un punto cuenta como visto
@@ -35,7 +35,6 @@ export class Backdrop {
     this.tw = Math.round(win.w); this.th = Math.round(win.h);
     const n = this.tw * this.th;
     this.rgb = new Float32Array(n * 3); this.conf = new Float32Array(n); this.rate = new Uint8Array(n); this.lum = new Float32Array(n);
-    this.known = new Uint8Array(n);         // 255 = visto de verdad (lo mismo que conf > SEEN, como textura)
     this.odd = new Uint8Array(n);           // cuántos cuadros seguidos lleva sin parecerse a lo guardado
     this.clean = new Uint8Array(n);         // 1 = se vio sin nadie en cuadro: es la referencia, no se vuelve a tocar cerca de la persona
     this.gw = Math.ceil(w / CELL); this.gh = Math.ceil(h / CELL);
@@ -44,16 +43,18 @@ export class Backdrop {
     this.sum = new Float32Array(g * 3); this.ref = new Float32Array(g * 3); this.cnt = new Float32Array(g); this.far = new Float32Array(g); this.sq = new Float32Array(g);
     this.col = new Float32Array(g * 3); this.colN = new Float32Array(g);
     this.flow = new Float32Array(g * 2);    // cuánto se aparta cada zona del movimiento general (px)
-    this.filled = new Uint8Array(n);        // 1 = no se ha visto, pero ya hay un relleno para mostrar …
-    this.made = new Float32Array(n * 3);    // … de este color
+    // 1 = aquí se enseña el relleno. Se queda así aunque luego se vea lo real: si no, al balancearte se irían
+    // destapando franjas cortadas con tu forma. Lo real entra de una vez, cuando ya se vio bastante
+    this.filled = new Uint8Array(n); this.made = new Float32Array(n * 3);   // made: color del relleno
+    this.show = new Uint8Array(n * 2);      // para la GPU, 0..255 y con transición: [lo real, el relleno]
     this.clear = new Uint8Array(n);         // a qué distancia de la persona se vio cada punto (pegado a ella puede ser su cabello o sus lentes)
     this.lut = new Float32Array(256);
     this.reset();
   }
   reset() {
-    this.rgb.fill(0); this.conf.fill(0); this.lum.fill(0); this.odd.fill(0); this.known.fill(0); this.clean.fill(0); this.filled.fill(0); this.clear.fill(0); this.rate.fill(0); this.gain.fill(1);
+    this.rgb.fill(0); this.conf.fill(0); this.lum.fill(0); this.odd.fill(0); this.show.fill(0); this.clean.fill(0); this.filled.fill(0); this.clear.fill(0); this.rate.fill(0); this.gain.fill(1);
     this.curve = 0; this.lut.fill(1); this.flow.fill(0); this.bent = false;
-    this.seenView = 0; this.seenBody = 0; this.missing = 0; this.mismatch = 0; this.empty = 0; this.box = null; this.turn = 0;
+    this.seenView = 0; this.seenBody = 0; this.missing = 0; this.mismatch = 0; this.empty = 0; this.box = null; this.turn = 0; this.got = 0; this.got0 = 0; this.fresh = false;
   }
 
   // Lienzo (texel de este modelo) → cuadro, en coordenadas continuas (centro de píxel en +0.5)
@@ -73,7 +74,7 @@ export class Backdrop {
   // px: RGBA del cuadro · gray: su brillo, algo suavizado · dist: distancia a la persona · learn: ¿aprender este
   // cuadro? · speed: px/cuadro · still: la cámara está quieta
   update(px, gray, dist, H, { learn = true, speed = 0, nobody = false, still = false } = {}) {
-    const { w, h, tw, rgb, conf, clean, filled, known: map, lut, lum, odd, flow, clear: room, rate, gw, gh, gain, sum, ref, cnt, far, sq, col, colN } = this;
+    const { w, h, tw, rgb, conf, clean, filled, show, lut, lum, odd, flow, clear: room, rate, gw, gh, gain, sum, ref, cnt, far, sq, col, colN } = this;
     const M = this.texelToFrame(H), B = this.box = this.viewBox(M), m0 = M[0], m3 = M[3], m6 = M[6];
     this.empty = nobody ? this.empty + 1 : 0;
     if (learn && !still) this.solveFlow(gray, dist, M);
@@ -136,11 +137,19 @@ export class Backdrop {
         const z = Math.min(255, Math.round(a * 255)); if (!z) continue;
         a = z / 255; rate[t] = z; if (d > room[t]) room[t] = d;
         const kn = k * (1 - a) + a, wo = k * (1 - a) / kn, wn = a / kn;
-        rgb[o] = rgb[o] * wo + r * wn; rgb[o + 1] = rgb[o + 1] * wo + g * wn; rgb[o + 2] = rgb[o + 2] * wo + b * wn; conf[t] = kn; if (kn > SEEN) map[t] = 255;
+        rgb[o] = rgb[o] * wo + r * wn; rgb[o + 1] = rgb[o + 1] * wo + g * wn; rgb[o + 2] = rgb[o + 2] * wo + b * wn; conf[t] = kn;
         const gx = Math.max(0, Math.min(w - 1.001, x - 0.5)), gy = Math.max(0, Math.min(h - 1.001, y - 0.5)), ix = gx | 0, iy = gy | 0, hx = gx - ix, hy = gy - iy, s = iy * w + ix;
         lum[t] = lum[t] * wo + ((gray[s] * (1 - hx) + gray[s + 1] * hx) * (1 - hy) + (gray[s + w] * (1 - hx) + gray[s + w + 1] * hx) * hy) * lk / (gain[c] * 0.299 + gain[c + 1] * 0.587 + gain[c + 2] * 0.114) * wn;
       }
     }
+    let fake = 0, late = 0;                                  // cuánto de lo rellenado ya se vio de verdad
+    for (let j = B.y0; j < B.y1; j++) for (let t = j * tw + B.x0, e = j * tw + B.x1; t < e; t++) {
+      const f = filled[t], k = conf[t] > SEEN, o = t * 2, a = show[o], b = show[o + 1]; if (f) { fake++; if (k) late++; }
+      if (f) { if (a) show[o] = Math.max(0, a - 16); if (b < 255) show[o + 1] = Math.min(255, b + 16); }
+      else { if (k && a < 255) show[o] = b ? Math.min(255, a + 16) : 255; if (b) show[o + 1] = Math.max(0, b - 16); }
+    }
+    this.got = fake > 40 ? late / fake : 0;
+    if (this.fresh) { this.got0 = this.got; this.fresh = false; }   // lo que se tapó a propósito no cuenta como visto después
     this.seenView = view ? viewSeen / view : 0;
     this.seenBody = body > 40 ? bodySeen / body : this.seenView;
     this.missing = body > 40 ? hole / body : 0;            // sin ver y sin relleno
@@ -251,46 +260,53 @@ export class Backdrop {
   }
 
   // Lo que necesita el relleno: un recorte del lienzo alrededor de lo que se ve ahora. Lo que ya se rellenó
-  // se deja como está (si no, cambiaría cada vez que te mueves), salvo que se pida rehacerlo todo
+  // se deja como está (si no, cambiaría cada vez que te mueves), salvo que se pida rehacerlo todo.
+  // want: 1 = falta y está en el cuadro, 2 = falta en la franja de alrededor (por si se mueve el teléfono)
   fillJob(H, redo = false) {
     const M = this.texelToFrame(H), { x0, y0, x1, y1 } = this.viewBox(M, 0.06), w = x1 - x0, h = y1 - y0, { tw, rgb, conf, filled, made, clear } = this;
     if (w < 24 || h < 24) return null;
     const out = new Float32Array(w * h * 3), known = new Uint8Array(w * h), want = new Uint8Array(w * h), room = new Uint8Array(w * h); let miss = 0;
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const t = (y0 + j) * tw + x0 + i, o = j * w + i, real = conf[t] > SEEN;
-      if (real || (filled[t] && !redo)) {
+      const t = (y0 + j) * tw + x0 + i, o = j * w + i, old = filled[t] && !redo, real = conf[t] > SEEN && !old;
+      if (real || old) {
         const c = real ? rgb : made; known[o] = 1; out[o * 3] = c[t * 3]; out[o * 3 + 1] = c[t * 3 + 1]; out[o * 3 + 2] = c[t * 3 + 2];
         if (real) room[o] = clear[t];
         continue;
       }
       const u = x0 + i + 0.5, v = y0 + j + 0.5, q = M[6] * u + M[7] * v + M[8], x = (M[0] * u + M[1] * v + M[2]) / q / this.w, y = (M[3] * u + M[4] * v + M[5]) / q / this.h;
-      if (x > -0.06 && y > -0.06 && x < 1.06 && y < 1.06) { want[o] = 1; miss++; }
+      if (x > 0 && y > 0 && x < 1 && y < 1) { want[o] = 1; miss++; } else if (x > -0.06 && y > -0.06 && x < 1.06 && y < 1.06) want[o] = 2;
     }
     return { x0, y0, w, h, rgb: out, known, want, clear: room, miss };
   }
 
   // Guarda lo que devolvió el relleno. off: textura de desplazamientos · tones: textura de tonos (RGBA, 0..1)
-  applyFill({ x0, y0, w, h, x, y, tone }, off, tones) {
-    const { tw, rgb, filled, made } = this; off.fill(0);
+  applyFill({ redo, x0, y0, w, h, x, y, tone, cover }, off, tones) {
+    const { tw, rgb, conf, filled, made } = this; off.fill(0);
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const o = j * w + i; if (x[o] < 0) continue;
-      const t = (y0 + j) * tw + x0 + i, s = ((y0 + y[o]) * tw + x0 + x[o]) * 3, real = this.conf[t] > SEEN; if (!real) filled[t] = 1;
+      const o = j * w + i, t = (y0 + j) * tw + x0 + i, k = conf[t] > SEEN;
+      if (cover[o]) filled[t] = 1; else if (redo && k) filled[t] = 0;
+      if (x[o] < 0) continue;
+      const s = ((y0 + y[o]) * tw + x0 + x[o]) * 3;
       off[t * 4] = x[o] - i; off[t * 4 + 1] = y[o] - j; off[t * 4 + 2] = 1;
-      for (let a = 0; a < 3; a++) { tones[t * 4 + a] = tone[o * 3 + a] / 255; if (!real) made[t * 3 + a] = rgb[s + a] + tone[o * 3 + a]; }
+      for (let a = 0; a < 3; a++) { tones[t * 4 + a] = tone[o * 3 + a] / 255; if (cover[o]) made[t * 3 + a] = rgb[s + a] + tone[o * 3 + a]; }
     }
+    if (redo || !this.got0) this.fresh = true;
   }
+
+  // Ya se vio todo: el relleno sobra
+  uncover() { const { conf, filled } = this; for (let t = 0; t < filled.length; t++) if (conf[t] > SEEN) filled[t] = 0; this.got = this.got0 = 0; }
 
   // Cambia el origen del lienzo: X' = T·X (la GPU hace lo mismo con su copia, usando lo que devuelve)
   rebase(T) {
     const { win, tw, th } = this, A = new Float64Array([win.w / tw, 0, win.x - 0.5, 0, win.h / th, win.y - 0.5, 0, 0, 1]), M = mul3(inv3(A), mul3(inv3(T), A));
-    const rgb = new Float32Array(this.rgb.length), conf = new Float32Array(this.conf.length), clean = new Uint8Array(this.clean.length), filled = new Uint8Array(clean.length), clear = new Uint8Array(clean.length), made = new Float32Array(rgb.length), lum = new Float32Array(conf.length), odd = new Uint8Array(conf.length), known = new Uint8Array(conf.length);
+    const rgb = new Float32Array(this.rgb.length), conf = new Float32Array(this.conf.length), clean = new Uint8Array(this.clean.length), filled = new Uint8Array(clean.length), clear = new Uint8Array(clean.length), made = new Float32Array(rgb.length), lum = new Float32Array(conf.length), odd = new Uint8Array(conf.length), show = new Uint8Array(conf.length * 2);
     for (let j = 0; j < th; j++) for (let i = 0; i < tw; i++) {
       const u = i + 0.5, v = j + 0.5, q = M[6] * u + M[7] * v + M[8], x = Math.floor((M[0] * u + M[1] * v + M[2]) / q), y = Math.floor((M[3] * u + M[4] * v + M[5]) / q);
       if (x < 0 || y < 0 || x >= tw || y >= th) continue;
-      const s = y * tw + x, t = j * tw + i; conf[t] = this.conf[s]; clean[t] = this.clean[s]; filled[t] = this.filled[s]; clear[t] = this.clear[s]; lum[t] = this.lum[s]; odd[t] = this.odd[s]; known[t] = this.known[s];
+      const s = y * tw + x, t = j * tw + i; conf[t] = this.conf[s]; clean[t] = this.clean[s]; filled[t] = this.filled[s]; clear[t] = this.clear[s]; lum[t] = this.lum[s]; odd[t] = this.odd[s]; show[t * 2] = this.show[s * 2]; show[t * 2 + 1] = this.show[s * 2 + 1];
       for (let a = 0; a < 3; a++) { rgb[t * 3 + a] = this.rgb[s * 3 + a]; made[t * 3 + a] = this.made[s * 3 + a]; }
     }
-    Object.assign(this, { rgb, conf, clean, filled, clear, made, lum, odd, known });
+    Object.assign(this, { rgb, conf, clean, filled, clear, made, lum, odd, show });
     return M;                              // texel nuevo → texel anterior
   }
 }
