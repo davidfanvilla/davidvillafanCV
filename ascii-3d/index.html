@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#000000">
   <meta property="og:title" content="Cuerpo ASCII 3D">
   <meta property="og:description" content="Tu cuerpo convertido en código ASCII 3D en tiempo real.">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
   <video id="video" playsinline muted autoplay></video>
@@ -18,13 +18,19 @@
     <div class="intro__card">
       <h1>CUERPO<span>ASCII</span>3D</h1>
       <p>Tu cuerpo se convierte en código en tiempo real. Lo demás se queda como el mundo real.</p>
-      <p class="tip">Tip: muévete un poco (o sal del cuadro un momento) al inicio, así la cámara aprende el fondo y tu cuerpo desaparece por completo.</p>
+      <p class="tip">Apoya el teléfono (o sostenlo firme) y sal del cuadro un momento cuando te lo pida: así guarda lo que hay detrás de ti y te vuelves transparente de verdad.</p>
       <button id="start" class="btn btn--big">Activar cámara</button>
       <p id="status" class="status">Todo se procesa en tu dispositivo. Nada se sube a internet.</p>
     </div>
   </section>
 
   <div id="recDot" class="rec-dot" hidden>● REC <span id="recTime">0:00</span></div>
+
+  <div id="guide" class="guide" hidden>
+    <p id="guideText"></p>
+    <div class="guide__track"><i id="guideBar"></i></div>
+    <button id="skip" class="btn" hidden>Seguir así</button>
+  </div>
 
   <aside id="panel" class="panel" hidden>
     <button id="togglePanel" class="panel__toggle" aria-label="Mostrar/ocultar controles">⚙</button>
@@ -34,6 +40,12 @@
       <label>Densidad <input id="cell" type="range" min="7" max="24" value="12"></label>
       <label>Profundidad 3D <input id="depth" type="range" min="0" max="100" value="60"></label>
       <label>Giro 3D <input id="spin" type="range" min="0" max="100" value="45"></label>
+      <label>Al terminar
+        <select id="finish">
+          <option value="invisible">Transparente</option>
+          <option value="glass">Cristal (se nota tu silueta)</option>
+        </select>
+      </label>
       <label>Paleta
         <select id="palette">
           <option value="cyan">Cian</option>
@@ -43,15 +55,25 @@
         </select>
       </label>
       <div class="panel__row">
+        <button id="relearn" class="btn">Guardar fondo otra vez</button>
         <button id="flip" class="btn">Cambiar cámara</button>
         <button id="shot" class="btn">Foto</button>
         <button id="rec" class="btn">● Grabar</button>
         <button id="full" class="btn">Pantalla completa</button>
       </div>
+      <p id="bgInfo" class="bg-info">Fondo real detrás de ti: 0% visto</p>
       <p id="fps" class="fps">-- fps</p>
     </div>
   </aside>
 
-  <script type="module" src="app.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module" src="app.js?v=9"></script>
 </body>
 </html>
