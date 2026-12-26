@@ -1,8 +1,14 @@
 // Cuerpo ASCII 3D — segmentación de persona con MediaPipe + render WebGL (three.js).
 // El fondo es el video real de la cámara; el cuerpo se convierte en letras 3D de verdad
-// (extruidas, con bisel, luz, reflejos y sombras) que luego se deshacen y te vuelven invisible.
+// (extruidas, con bisel, luz, reflejos y sombras) que luego se deshacen y te vuelven transparente.
+//
+// Cómo se logra la transparencia: la cámara va guardando el fondo real (lienzo). track.js lo mantiene
+// alineado aunque muevas el teléfono, backdrop.js decide qué aprender y corrige la luz, y fill.js
+// completa con trozos reales lo que nunca se vio. Al final tu cuerpo se cambia por ese fondo.
 import * as THREE from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { CameraTracker, inv3, mul3 } from "./track.js?v=8";
+import { Backdrop, distanceTo, CELL } from "./backdrop.js?v=8";
 import { FilesetResolver, ImageSegmenter } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
@@ -13,9 +19,16 @@ const CHAR_POOL = [" ", ".", "-", "=", "+", "π", "ℏ", "ψ", "λ", "Ω", "Σ",
 const SLOTS = 20;            // caracteres activos (como asciiChars en el original)
 const SHUFFLE_MS = 250;      // ≈ cada 15 frames a 60 fps
 const SEG_SIZE = 256;        // resolución de entrada para la segmentación (lado mayor)
-const PLATE_SIZE = 1024;     // resolución del fondo aprendido (lado mayor)
-const MAX_GLYPHS = 3000;     // tope de letras 3D en pantalla (rendimiento en teléfonos)
-const WARMUP_FRAMES = 15;    // frames sin aprender el fondo al arrancar (el modelo aún no ve bien)
+const PLATE_SIZE = 1280;     // resolución del fondo guardado (lado mayor de lo que se ve)
+const MARGIN = 0.28;         // el lienzo es más grande que la pantalla: sitio para cuando mueves el teléfono
+const MAX_GLYPHS = 3600;     // tope de letras 3D en pantalla (rendimiento en teléfonos)
+const WARMUP_FRAMES = 15;    // cuadros sin aprender el fondo al arrancar (el modelo aún no ve bien)
+const HOLD_MS = 3000;        // el cuerpo completo en código antes de empezar a deshacerse
+const FADE_WIN = 0.22;       // cuánto tarda en irse cada letra (fracción del total)
+const BODY_FADE = 0.7;       // el cuerpo ya es del todo transparente en esta fracción del total
+const WAIT_MS = 12000;       // cuánto se espera a que salgas del cuadro antes de seguir de todos modos
+const NEAR = 96;             // hasta qué distancia del cuerpo (px de la imagen pequeña) se busca su sombra
+const READY = 0.97;          // fracción del fondo detrás de ti que hay que haber visto
 
 const PALETTES = {
   cyan:   { body: "#4fe3f5", glow: "#19f6ff" },
@@ -27,6 +40,7 @@ const PALETTES = {
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
 const video = $("video"), stage = $("stage");
+const guide = { box: $("guide"), text: $("guideText"), bar: $("guideBar"), skip: $("skip") };
 const ui = { bg: $("bgInfo"), dur: $("dur"), cell: $("cell"), depth: $("depth"), spin: $("spin"), palette: $("palette"), finish: $("finish"), fps: $("fps") };
 
 // Canvas pequeño (CPU): entrada para la segmentación y para leer el brillo
@@ -35,29 +49,35 @@ const segCtx = seg.getContext("2d", { willReadFrequently: true });
 // Cuadro completo de la cámara, congelado en el mismo instante que se segmenta
 const frameCanvas = document.createElement("canvas");
 const frameCtx = frameCanvas.getContext("2d");
+// Reducción en pasos a la mitad: la imagen pequeña queda limpia (sin dientes) y el seguimiento es preciso
+const halfA = document.createElement("canvas"), halfB = document.createElement("canvas");
+const ctxA = halfA.getContext("2d"), ctxB = halfB.getContext("2d");
+// Muestra 1:1 para medir el grano de la cámara
+const grain = document.createElement("canvas"); grain.width = grain.height = 48;
+const grainCtx = grain.getContext("2d", { willReadFrequently: true });
 
 // ---------- Estado ----------
 let segmenter, stream, facing = "user";
 let W = 0, H = 0, DPR = 1, cell = 12, cols = 0, rows = 0;
 let crop = { x: 0, y: 0, w: 1, h: 1 };
 let mask = new Float32Array(0);          // máscara suavizada (temporal)
-let m1 = new Float32Array(0), m2 = new Float32Array(0), m3 = new Float32Array(0); // dilataciones
-let maskData = new Uint8Array(0);        // R: cuerpo, G: zona a borrar, B: zona de fondo limpio
+let hold = new Float32Array(0);          // por dónde anduvo el cuerpo hace un instante
+let distNow = new Float32Array(0), distHold = new Float32Array(0); // distancia al cuerpo (px)
+let gray = new Float32Array(0), blocked = new Uint8Array(0);
+let maskData = new Uint8Array(0);        // R: cuerpo, G: zona a borrar, A: cercanía al cuerpo
 let cellIdx = new Int32Array(0);         // celda -> índice en la máscara
 let slots = new Uint8Array(SLOTS);       // índices a CHAR_POOL
-let lastShuffle = 0, lastVideoTime = -1, framesSeen = 0, maskMax = 0, emptyFrames = 0;
+let lastShuffle = 0, lastVideoTime = -1, framesSeen = 0;
+let person = false, nobody = false;      // ¿hay alguien en el cuadro? (entre una y otra: entrando o saliendo)
 let pivotX = 0, pivotY = 0;
-let px = new Uint8ClampedArray(0);       // píxeles del frame pequeño (brillo)
-// Desintegración: el código aparece, se sostiene y luego se deshace hasta desaparecer
-const HOLD_MS = 3000;
-const FADE_WIN = 0.18;
-let dissolveStart = 0;
+let px = new Uint8ClampedArray(0);       // píxeles del cuadro pequeño
+let tracker, backdrop, plateKey = "", noise = 2.2, badFrames = 0;
+// Desintegración: el código aparece, espera a tener el fondo y luego se deshace hasta desaparecer
+let dissolveStart = 0, bodySince = 0, goneSince = 0, skipWait = false;
 let rndA = new Float32Array(0), rndB = new Float32Array(0), rndC = new Float32Array(0);
-let kCell = new Float32Array(0), kData = new Uint8Array(0);
-// Exposición: la cámara cambia el brillo sola; el fondo aprendido se guarda "normalizado"
-// y se corrige al mostrarlo, para que la zona donde estabas no se vea más clara u oscura.
-const G = new THREE.Vector3(1, 1, 1);
-let statsTick = 0;
+let kCell = new Float32Array(0);
+// Relleno de lo que nunca se vio (en un hilo aparte)
+let filler = null, fillBusy = false, fillEpoch = 0, fillLast = 0, fillSeen = 0, synthFrames = 0;
 
 // ---------- WebGL ----------
 let renderer, halfFloat = false;
@@ -65,9 +85,8 @@ const quadScene = new THREE.Scene(), quadCam = new THREE.OrthographicCamera(-1, 
 const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
 quad.frustumCulled = false;
 quadScene.add(quad);
-let videoTex, maskTex, kTex;
-let plateRT, fillRT, statsLiveRT, statsPlateRT, statsCovRT, downRTs = [], upRTs = [];
-let coverage = 0;                        // fracción de la pantalla cuyo fondo real ya se vio
+let videoTex, maskTex, rateTex, knownTex, gainTex, softTex, offTex, toneTex;
+let plateRT, synthRT, PW = 0, PH = 0;    // fondo real guardado · relleno de lo no visto
 // Escena 3D de las letras
 const scene3 = new THREE.Scene();
 const camera3 = new THREE.PerspectiveCamera(30, 1, 10, 40000);
@@ -79,129 +98,148 @@ const _c = new THREE.Color(), baseColor = new THREE.Color();
 
 // ---------- Shaders ----------
 const VERT = /* glsl */`varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
-// s = coordenadas de pantalla (0..1, y hacia abajo). Los render targets se guardan con y hacia arriba.
+// s = pantalla (0..1, y hacia abajo) · p = lienzo (0..1, y hacia abajo). Los render targets van con y hacia arriba.
 const COMMON = /* glsl */`
   varying vec2 vUv;
   uniform vec4 uCrop;     // recorte del video (normalizado)
   uniform float uMirror;
-  vec2 screenS() { return vec2(vUv.x, 1.0 - vUv.y); }
-  vec2 rtUV(vec2 s) { return vec2(s.x, 1.0 - s.y); }
+  vec2 flipY(vec2 s) { return vec2(s.x, 1.0 - s.y); }
   vec2 videoUV(vec2 s) { float x = uMirror > 0.5 ? 1.0 - s.x : s.x; return vec2(uCrop.x + x * uCrop.z, uCrop.y + s.y * uCrop.w); }
+  vec2 project(mat3 m, vec2 v) { vec3 q = m * vec3(v, 1.0); return q.xy / q.z; }
+  // La cámara cambia la exposición sola: factor por zona (gain) y curva (los oscuros cambian más que los claros)
+  uniform float uCurve;
+  vec3 curve(vec3 c, float e) { return c * pow(max(dot(c, vec3(0.299, 0.587, 0.114)), 0.02) / 0.502, e); }
+  float inside(vec2 v) { return step(0.0, v.x) * step(0.0, v.y) * step(v.x, 1.0) * step(v.y, 1.0); }
+  float max3(vec3 v) { return max(v.x, max(v.y, v.z)); }
   float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
   float vnoise(vec2 p) {
     vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
   }
+  // Muestreo Catmull-Rom: mover el fondo unas fracciones de píxel sin que pierda nitidez
+  vec4 sharp(sampler2D t, vec2 uv, vec2 size) {
+    vec2 sp = uv * size, tc = floor(sp - 0.5) + 0.5, f = sp - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2, a = (tc - 1.0) / size, b = (tc + w2 / w12) / size, c = (tc + 2.0) / size;
+    float k1 = w12.x * w0.y, k2 = w0.x * w12.y, k3 = w12.x * w12.y, k4 = w3.x * w12.y, k5 = w12.x * w3.y;
+    return (texture2D(t, vec2(b.x, a.y)) * k1 + texture2D(t, vec2(a.x, b.y)) * k2 + texture2D(t, b) * k3
+          + texture2D(t, vec2(c.x, b.y)) * k4 + texture2D(t, vec2(b.x, c.y)) * k5) / (k1 + k2 + k3 + k4 + k5);
+  }
 `;
-const sharedU = () => ({ uCrop: { value: new THREE.Vector4(0, 0, 1, 1) }, uMirror: { value: 1 } });
-
-// 1) Aprender el fondo: suma (premultiplicada) del video donde NO hay persona.
-//    rgb = color * cobertura; a = cobertura (cuánto de ese píxel ya se vio).
-const learnMat = new THREE.ShaderMaterial({
-  vertexShader: VERT,
-  fragmentShader: COMMON + /* glsl */`
-    uniform sampler2D uVideo, uMask; uniform vec3 uInvG; uniform float uRate;
-    void main() {
-      vec2 s = screenS();
-      float a = texture2D(uMask, s).b * uRate;
-      vec3 live = texture2D(uVideo, videoUV(s)).rgb;
-      gl_FragColor = vec4(live * uInvG * a, a);
-    }`,
-  uniforms: { ...sharedU(), uVideo: { value: null }, uMask: { value: null }, uInvG: { value: new THREE.Vector3(1, 1, 1) }, uRate: { value: 0.45 } },
+const U = (o) => Object.fromEntries(Object.entries(o).map(([k, value]) => [k, { value }]));
+const sharedU = () => U({ uCrop: new THREE.Vector4(0, 0, 1, 1), uMirror: 1, uCurve: 0 });
+const over = {                            // mezcla "encima" con color ya multiplicado por su alfa
   blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
   blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
   blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
   depthTest: false, depthWrite: false,
-});
+};
+const plain = { blending: THREE.NoBlending, depthTest: false, depthWrite: false };
 
-// 2) Rellenar lo que nunca se vio (detrás del cuerpo) con una pirámide "push-pull":
-//    se promedia hacia abajo lo conocido y se devuelve hacia arriba solo donde falta.
-const downMat = new THREE.ShaderMaterial({
-  vertexShader: VERT,
-  fragmentShader: /* glsl */`
-    varying vec2 vUv; uniform sampler2D uSrc;
-    void main() {
-      vec4 c = texture2D(uSrc, vUv);               // filtro lineal = promedio 2x2
-      float w = min(1.0, c.a * 4.0);               // confianza saturada
-      gl_FragColor = c.a > 1e-4 ? vec4(c.rgb / c.a * w, w) : vec4(0.0);
-    }`,
-  uniforms: { uSrc: { value: null } }, depthTest: false, depthWrite: false, blending: THREE.NoBlending,
-});
-const pullMat = new THREE.ShaderMaterial({
-  vertexShader: VERT,
-  fragmentShader: /* glsl */`
-    varying vec2 vUv; uniform sampler2D uFine, uCoarse; uniform float uNormCoarse; uniform vec2 uCoarseTexel;
-    vec4 tap(vec2 uv) {
-      vec4 c = texture2D(uCoarse, uv);
-      return uNormCoarse > 0.5 ? (c.a > 1e-4 ? vec4(c.rgb / c.a, 1.0) : vec4(0.0)) : c;
-    }
-    void main() {
-      vec4 f = texture2D(uFine, vUv);
-      // 4 muestras desplazadas: subir de nivel sin dejar cuadros
-      vec2 o = uCoarseTexel * 0.5;
-      vec4 c = 0.25 * (tap(vUv + vec2(-o.x, -o.y)) + tap(vUv + vec2(o.x, -o.y)) + tap(vUv + vec2(-o.x, o.y)) + tap(vUv + vec2(o.x, o.y)));
-      gl_FragColor = f + (1.0 - f.a) * c;
-    }`,
-  uniforms: { uFine: { value: null }, uCoarse: { value: null }, uNormCoarse: { value: 0 }, uCoarseTexel: { value: new THREE.Vector2() } },
-  depthTest: false, depthWrite: false, blending: THREE.NoBlending,
-});
-
-// 3) Medir exposición: mismo conjunto de píxeles (fondo visible y ya aprendido) en vivo y en el fondo guardado.
-const statsMat = new THREE.ShaderMaterial({
-  vertexShader: VERT,
+// 1) Guardar el fondo: cada punto del lienzo busca dónde está ahora en la cámara y se aprende con la
+//    rapidez que decidió backdrop.js.  rgb = color * confianza; a = confianza (cuánto se ha visto).
+const learnMat = new THREE.ShaderMaterial({
+  vertexShader: VERT, ...over,
   fragmentShader: COMMON + /* glsl */`
-    uniform sampler2D uVideo, uMask, uPlate; uniform float uMode;
+    uniform sampler2D uVideo, uRate, uGain, uSoft; uniform mat3 uP2F; uniform vec2 uVideoPx, uCellK;
     void main() {
-      vec2 s = screenS();
-      vec4 P = texture2D(uPlate, rtUV(s));
-      float w = texture2D(uMask, s).b * step(0.85, P.a);
-      if (uMode > 1.5) { gl_FragColor = vec4(step(0.85, P.a)); return; }  // cobertura
-      vec3 v = uMode < 0.5 ? texture2D(uVideo, videoUV(s)).rgb : P.rgb / max(P.a, 1e-3);
-      gl_FragColor = vec4(v * w * 0.5, w);
+      vec2 p = flipY(vUv); float r = texture2D(uRate, p).r;
+      vec2 s = project(uP2F, p);
+      s += vec2(texture2D(uGain, s * uCellK).a, texture2D(uSoft, s * uCellK).a);   // lo que falta por mover en esta zona
+      if (r < 0.002 || inside(s) < 0.5) discard;
+      vec3 live = clamp(sharp(uVideo, videoUV(s), uVideoPx).rgb, 0.0, 1.0) / texture2D(uGain, s * uCellK).rgb;
+      live = curve(live, -uCurve / (1.0 + uCurve));
+      gl_FragColor = vec4(live * r, r);
     }`,
-  uniforms: { ...sharedU(), uVideo: { value: null }, uMask: { value: null }, uPlate: { value: null }, uMode: { value: 0 } },
-  depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+  uniforms: { ...sharedU(), ...U({ uVideo: null, uRate: null, uGain: null, uSoft: null, uP2F: new THREE.Matrix3(), uVideoPx: new THREE.Vector2(1, 1), uCellK: new THREE.Vector2(1, 1) }) },
 });
 
-// 4) Composición final en pantalla: video real + fondo aprendido donde estaba tu cuerpo.
+// 2) Relleno: cada punto que nunca se vio copia, a resolución completa, el trozo de fondo real que
+//    eligió fill.js (con el tono igualado). Se mezclan los 4 vecinos para que no haya escalones.
+const synthMat = new THREE.ShaderMaterial({
+  vertexShader: VERT, ...over,
+  fragmentShader: COMMON + /* glsl */`
+    uniform sampler2D uPlate, uOff, uTone; uniform vec2 uGrid; uniform float uMix;
+    void main() {
+      vec2 p = flipY(vUv), g = p * uGrid - 0.5, b = floor(g), f = g - b; vec4 acc = vec4(0.0);
+      for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        vec2 o = vec2(float(i), float(j)), c = (b + o + 0.5) / uGrid; vec4 d = texture2D(uOff, c);
+        if (d.z < 0.5) continue;
+        vec4 P = texture2D(uPlate, flipY(p + d.xy / uGrid)); if (P.a < 0.3) continue;
+        float w = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y) + 1e-4;
+        acc += vec4(P.rgb / P.a + texture2D(uTone, c).rgb, 1.0) * w;
+      }
+      if (acc.a < 1e-4) discard;
+      gl_FragColor = vec4(clamp(acc.rgb / acc.a, 0.0, 1.0), 1.0) * uMix;
+    }`,
+  uniforms: { ...sharedU(), ...U({ uPlate: null, uOff: null, uTone: null, uGrid: new THREE.Vector2(1, 1), uMix: 1 }) },
+});
+
+// Mover el lienzo cuando la cámara se aleja de donde empezó
+const moveMat = new THREE.ShaderMaterial({
+  vertexShader: VERT, ...plain,
+  fragmentShader: COMMON + /* glsl */`
+    uniform sampler2D uSrc; uniform mat3 uMove;
+    void main() { vec2 p = project(uMove, flipY(vUv)); gl_FragColor = inside(p) > 0.5 ? texture2D(uSrc, flipY(p)) : vec4(0.0); }`,
+  uniforms: { ...sharedU(), ...U({ uSrc: null, uMove: new THREE.Matrix3() }) },
+});
+
+// 3) Pantalla: la cámara en vivo y, donde está tu cuerpo, el fondo real que hay detrás.
 const compMat = new THREE.ShaderMaterial({
-  vertexShader: VERT,
+  vertexShader: VERT, ...plain, toneMapped: false,
   fragmentShader: COMMON + /* glsl */`
-    uniform sampler2D uVideo, uMask, uFill, uK;
-    uniform vec2 uGridScale, uRes; uniform vec3 uG, uGlow;
-    uniform float uTime, uSilOn, uGlass, uHasFill;
+    uniform sampler2D uVideo, uMask, uPlate, uSynth, uSoft, uGain, uKnown;
+    uniform mat3 uF2P; uniform vec2 uPlatePx, uVideoPx, uCellK, uScreen, uTexel;
+    uniform float uTime, uFade, uSil, uGlass, uHasPlate, uNoise;
     void main() {
-      vec2 s = screenS();
-      vec4 m = texture2D(uMask, s);                 // r: cuerpo, g: zona a borrar
-      float k = texture2D(uK, s * uGridScale).r;    // 0 = intacto, 1 = ya se deshizo
-      float a = m.g * k * uHasFill;
-      // Frente de desintegración: el aire "se dobla" como cristal y luego queda limpio
-      float front = 4.0 * k * (1.0 - k) * m.g;
-      float glass = uGlass * a;
-      float bend = front + glass;
-      vec2 n = vec2(vnoise(s * vec2(36.0, 24.0) + uTime * 0.8), vnoise(s * vec2(29.0, 31.0) - uTime * 0.6)) - 0.5;
-      vec2 off = n * bend * 0.02;
+      vec2 s = flipY(vUv);
+      vec4 m = texture2D(uMask, s);                 // r: cuerpo, g: zona a borrar, a: cercanía
       vec3 live = texture2D(uVideo, videoUV(s)).rgb;
-      vec4 F = texture2D(uFill, rtUV(s + off));
-      vec3 bg = F.rgb / max(F.a, 1e-3) * uG;
-      // Grano de cámara para que el parche tenga la misma textura que el video
-      bg += (hash(s * uRes + fract(uTime * 7.0)) - 0.5) * 0.03;
-      vec3 col = mix(live, bg, a);
-      // Modo cristal: un borde de luz muy tenue, como el contorno de un vidrio
-      float rim = clamp(4.0 * m.g * (1.0 - m.g), 0.0, 1.0);
-      col += vec3(0.9, 0.97, 1.0) * rim * glass * 0.10;
-      col += uGlow * front * 0.08;                   // destello tenue donde se está deshaciendo
-      // Oscurece el cuerpo bajo las letras; se aclara en cuanto cada letra empieza a irse
-      col *= 1.0 - m.r * (1.0 - smoothstep(0.0, 0.3, k)) * 0.82 * uSilOn;
+      vec3 col = live * (1.0 - m.r * 0.82 * uSil);  // el cuerpo se oscurece bajo las letras
+      float fade = uFade * uHasPlate;
+      if (fade > 0.0 && m.g + m.a > 0.0) {
+        vec4 G = texture2D(uGain, s * uCellK), S = texture2D(uSoft, s * uCellK); vec2 bend = vec2(G.a, S.a); vec3 gain = G.rgb;
+        vec2 p = project(uF2P, s - bend);
+        // Modo cristal: la luz se dobla un poco al atravesarte
+        vec2 n = vec2(vnoise(s * vec2(36.0, 24.0) + uTime * 0.8), vnoise(s * vec2(29.0, 31.0) - uTime * 0.6)) - 0.5;
+        p += n * 0.02 * uGlass * fade * m.g;
+        vec4 P = sharp(uPlate, flipY(p), uPlatePx); vec4 Y = texture2D(uSynth, flipY(p));
+        // ¿Se vio de verdad este punto? El paso de lo real a lo rellenado se difumina
+        float seen = (texture2D(uKnown, p).r * 2.0 + texture2D(uKnown, p + vec2(uTexel.x, 0.0)).r + texture2D(uKnown, p - vec2(uTexel.x, 0.0)).r + texture2D(uKnown, p + vec2(0.0, uTexel.y)).r + texture2D(uKnown, p - vec2(0.0, uTexel.y)).r) / 6.0;
+        seen = smoothstep(0.5, 0.97, seen) * inside(p);
+        vec3 real = curve(P.rgb / max(P.a, 1e-3), uCurve) * gain, guess = curve(S.rgb * (1.0 - Y.a) + Y.rgb, uCurve) * gain;
+        // Zona a cambiar: el cuerpo; alrededor, si el fondo de ahí es conocido, una franja ancha que se va
+        // perdiendo poco a poco (así no hay un borde con tu forma); y cerca, todo lo que no coincida con el
+        // fondo: cabello suelto, lentes, algo en la mano.
+        float diff = smoothstep(0.035, 0.08, max3(abs(live - real)));
+        float zone = max(m.g, seen * max(smoothstep(0.50, 0.86, m.a), smoothstep(0.42, 0.58, m.a) * diff));
+        // Tu sombra en la pared también te delata: oscurece los tres colores por igual, y así se reconoce
+        if (seen > 0.0 && zone < 1.0) {
+          vec3 a = live, b = real;
+          for (int i = 0; i < 4; i++) {
+            vec2 o = vec2(i < 2 ? -1.0 : 1.0, i == 0 || i == 2 ? -1.0 : 1.0) * 4.0 / uScreen; vec4 Q = texture2D(uPlate, flipY(project(uF2P, s + o - bend)));
+            a += texture2D(uVideo, videoUV(s + o)).rgb; b += curve(Q.rgb / max(Q.a, 1e-3), uCurve) * gain;
+          }
+          vec3 q = a / max(b, 0.05); float k = dot(q, vec3(1.0 / 3.0));
+          float shade = smoothstep(0.012, 0.04, 1.0 - k) * smoothstep(0.35, 0.5, k) * (1.0 - smoothstep(0.07, 0.15, max3(abs(q - k)) / k));
+          zone = max(zone, seen * smoothstep(0.0, 0.25, m.a) * shade);
+        }
+        vec3 bg = mix(guess, real, seen);
+        vec2 v = floor(videoUV(s) * uVideoPx); float t = floor(uTime * 30.0);
+        float g = hash(v + t) + hash(v + vec2(1.0, 0.0) + t) + hash(v + vec2(0.0, 1.0) + t) + hash(v + vec2(1.0) + t) - 2.0;
+        bg += g * uNoise;                           // mismo grano que la cámara: el parche no se ve congelado
+        float rim = clamp(4.0 * m.g * (1.0 - m.g), 0.0, 1.0);
+        bg += vec3(0.9, 0.97, 1.0) * rim * uGlass * 0.10;
+        col = mix(col, bg, zone * fade);
+      }
       gl_FragColor = vec4(col, 1.0);
     }`,
   uniforms: {
-    ...sharedU(), uVideo: { value: null }, uMask: { value: null }, uFill: { value: null }, uK: { value: null },
-    uGridScale: { value: new THREE.Vector2(1, 1) }, uRes: { value: new THREE.Vector2(1, 1) }, uG: { value: G },
-    uGlow: { value: new THREE.Color() }, uTime: { value: 0 }, uSilOn: { value: 1 }, uGlass: { value: 0 }, uHasFill: { value: 0 },
+    ...sharedU(), ...U({ uVideo: null, uMask: null, uPlate: null, uSynth: null, uSoft: null, uGain: null, uKnown: null, uTexel: new THREE.Vector2(1, 1), uF2P: new THREE.Matrix3(),
+      uPlatePx: new THREE.Vector2(1, 1), uVideoPx: new THREE.Vector2(1, 1), uCellK: new THREE.Vector2(1, 1), uScreen: new THREE.Vector2(1, 1), uTime: 0, uFade: 0, uSil: 1, uGlass: 0, uHasPlate: 0, uNoise: 0.01 }),
   },
-  depthTest: false, depthWrite: false, toneMapped: false,
 });
+const videoMats = [learnMat, compMat];
 
 function pass(material, target) {
   quad.material = material;
@@ -266,7 +304,6 @@ function setPalette(name) {
   const p = PALETTES[name];
   baseColor.set(p.body);
   glyphMat.emissive.set(p.glow);
-  compMat.uniforms.uGlow.value.set(p.glow);
   if (rimLight) rimLight.color.set(p.glow);
   document.documentElement.style.setProperty("--accent", p.glow);
 }
@@ -282,48 +319,30 @@ function layout() {
   renderer.setPixelRatio(DPR);
   renderer.setSize(W, H, false);
 
-  // Recorte "cover" del video para llenar la pantalla sin deformar
+  // Recorte "cover" del video para llenar la pantalla sin deformar. En píxeles enteros: con el
+  // teléfono apoyado, el fondo guardado es una copia exacta del video
   const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
   const s = Math.max(W / vw, H / vh);
-  crop.w = W / s; crop.h = H / s;
-  crop.x = (vw - crop.w) / 2; crop.y = (vh - crop.h) / 2;
-  for (const m of [learnMat, statsMat, compMat]) {
+  crop.w = Math.min(vw, Math.round(W / s)); crop.h = Math.min(vh, Math.round(H / s));
+  crop.x = (vw - crop.w) >> 1; crop.y = (vh - crop.h) >> 1;
+  for (const m of videoMats) {
     m.uniforms.uCrop.value.set(crop.x / vw, crop.y / vh, crop.w / vw, crop.h / vh);
+    m.uniforms.uVideoPx.value.set(vw, vh);
   }
 
-  // Segmentación con el mismo aspecto que la pantalla
-  if (W >= H) { seg.width = SEG_SIZE; seg.height = Math.max(32, Math.round(SEG_SIZE * H / W)); }
-  else { seg.height = SEG_SIZE; seg.width = Math.max(32, Math.round(SEG_SIZE * W / H)); }
+  // Imagen pequeña (segmentación, seguimiento y brillo) con el mismo aspecto que la pantalla
+  const k = SEG_SIZE / Math.max(crop.w, crop.h);
+  seg.width = Math.max(32, Math.round(crop.w * k)); seg.height = Math.max(32, Math.round(crop.h * k));
+  halfA.width = crop.w >> 1; halfA.height = crop.h >> 1; halfB.width = crop.w >> 2; halfB.height = crop.h >> 2;
   const n = seg.width * seg.height;
-  mask = new Float32Array(n); m1 = new Float32Array(n); m2 = new Float32Array(n); m3 = new Float32Array(n);
+  mask = new Float32Array(n); hold = new Float32Array(n); distNow = new Float32Array(n); distHold = new Float32Array(n);
+  gray = new Float32Array(n); blocked = new Uint8Array(n);
   maskData = new Uint8Array(n * 4);
   maskTex?.dispose();
-  maskTex = new THREE.DataTexture(maskData, seg.width, seg.height, THREE.RGBAFormat);
-  maskTex.minFilter = maskTex.magFilter = THREE.LinearFilter;
-  maskTex.needsUpdate = true;
-
-  // Fondo aprendido a alta resolución (en la GPU)
-  const longSide = Math.min(PLATE_SIZE, Math.round(Math.max(crop.w, crop.h)));
-  const pk = longSide / Math.max(W, H);
-  const pw = Math.max(16, Math.round(W * pk)), ph = Math.max(16, Math.round(H * pk));
-  const type = halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
-  [plateRT, fillRT, statsLiveRT, statsPlateRT, statsCovRT, ...downRTs, ...upRTs].forEach((rt) => rt?.dispose());
-  plateRT = makeRT(pw, ph, type);
-  fillRT = makeRT(pw, ph, type);
-  downRTs = []; upRTs = [];
-  for (let w = pw, h = ph; w > 2 && h > 2;) {
-    w = Math.max(1, w >> 1); h = Math.max(1, h >> 1);
-    downRTs.push(makeRT(w, h, type));
-    upRTs.push(makeRT(w, h, type));
-  }
-  statsLiveRT = makeRT(32, 18, THREE.UnsignedByteType);
-  statsPlateRT = makeRT(32, 18, THREE.UnsignedByteType);
-  statsCovRT = makeRT(32, 18, THREE.UnsignedByteType);
-  coverage = 0;
-  renderer.setRenderTarget(plateRT); renderer.setClearColor(0x000000, 0); renderer.clear();
-  renderer.setRenderTarget(null);
-  G.set(1, 1, 1); framesSeen = 0;
-  compMat.uniforms.uRes.value.set(W * DPR, H * DPR);
+  maskTex = dataTex(maskData, seg.width, seg.height, THREE.RGBAFormat, THREE.UnsignedByteType, true);
+  // Otro recorte u otra cámara: el fondo guardado ya no sirve y se empieza de nuevo
+  const key = [facing, vw, vh, crop.w, crop.h].join();
+  if (key !== plateKey) { plateKey = key; framesSeen = 0; layoutPlate(); restart(); }
 
   // Cámara 3D: el plano z = 0 coincide píxel a píxel con la pantalla
   camera3.aspect = W / H;
@@ -342,9 +361,48 @@ function layout() {
   layoutGrid();
 }
 
+const dataTex = (data, w, h, format, type, linear) => {
+  const t = new THREE.DataTexture(data, w, h, format, type);
+  t.minFilter = t.magFilter = linear ? THREE.LinearFilter : THREE.NearestFilter;
+  t.needsUpdate = true;
+  return t;
+};
+
+// Lienzo del fondo: más grande que la pantalla y en la GPU, a la resolución del video
+function layoutPlate() {
+  const k = Math.min(1, PLATE_SIZE / Math.max(crop.w, crop.h)), fw = crop.w * k, fh = crop.h * k, sw = seg.width, sh = seg.height;
+  const mx = Math.ceil(fw * MARGIN), my = Math.ceil(fh * MARGIN);
+  PW = Math.ceil(fw) + 2 * mx; PH = Math.ceil(fh) + 2 * my;
+  tracker = new CameraTracker(sw, sh);
+  backdrop = new Backdrop(sw, sh, { x: -mx * sw / fw, y: -my * sh / fh, w: PW * sw / fw, h: PH * sh / fh });
+  const { tw, th, gw, gh } = backdrop;
+  [plateRT, synthRT, rateTex, knownTex, gainTex, softTex, offTex, toneTex].forEach((t) => t?.dispose());
+  plateRT = makeRT(PW, PH, halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType);
+  synthRT = makeRT(PW, PH, THREE.UnsignedByteType);
+  rateTex = dataTex(backdrop.rate, tw, th, THREE.RedFormat, THREE.UnsignedByteType, true);
+  knownTex = dataTex(backdrop.known, tw, th, THREE.RedFormat, THREE.UnsignedByteType, true);
+  gainTex = dataTex(new Uint16Array(gw * gh * 4), gw, gh, THREE.RGBAFormat, THREE.HalfFloatType, true);
+  softTex = dataTex(new Uint16Array(gw * gh * 4), gw, gh, THREE.RGBAFormat, THREE.HalfFloatType, true);
+  offTex = dataTex(new Float32Array(tw * th * 4), tw, th, THREE.RGBAFormat, THREE.FloatType, false);
+  toneTex = dataTex(new Float32Array(tw * th * 4), tw, th, THREE.RGBAFormat, THREE.FloatType, false);
+  synthMat.uniforms.uGrid.value.set(tw, th); compMat.uniforms.uTexel.value.set(1 / tw, 1 / th);
+  compMat.uniforms.uPlatePx.value.set(PW, PH); compMat.uniforms.uScreen.value.set(crop.w, crop.h);
+  for (const m of videoMats) m.uniforms.uCellK.value.set(sw / (gw * CELL), sh / (gh * CELL));
+  clearPlate();
+}
+
+// Olvida el fondo guardado y empieza de cero
+function clearPlate() {
+  tracker.reset(); backdrop.reset();
+  renderer.setClearColor(0x000000, 0);
+  for (const rt of [plateRT, synthRT]) { rt.scissorTest = false; renderer.setRenderTarget(rt); renderer.clear(); }
+  renderer.setRenderTarget(null);
+  badFrames = 0; fillEpoch++; fillBusy = false; fillSeen = 0; synthFrames = 0;
+}
+
 function layoutGrid() {
-  // En pantallas grandes se limita la densidad para no pasar de MAX_GLYPHS letras 3D
-  const minCell = Math.ceil(Math.sqrt((W * H) / (MAX_GLYPHS * 2)));
+  // En pantallas grandes se limita la densidad: que alcancen las letras aunque llenes el 80 % de la imagen
+  const minCell = Math.ceil(Math.sqrt((W * H) * 0.8 / MAX_GLYPHS));
   cell = Math.max(+ui.cell.value, minCell);
   cols = Math.ceil(W / cell); rows = Math.ceil(H / cell);
   const n = cols * rows;
@@ -357,17 +415,11 @@ function layoutGrid() {
     }
   }
   kCell = new Float32Array(n);
-  kData = new Uint8Array(n * 4);
-  kTex?.dispose();
-  kTex = new THREE.DataTexture(kData, cols, rows, THREE.RGBAFormat);
-  kTex.minFilter = kTex.magFilter = THREE.LinearFilter;
-  kTex.needsUpdate = true;
-  compMat.uniforms.uGridScale.value.set(W / (cols * cell), H / (rows * cell));
-  // Umbral de desintegración por celda: ruido + de arriba hacia abajo (como ceniza)
+  // Cuándo se va cada letra: al azar y en todo el cuerpo a la vez (sin ningún orden que parezca un barrido)
   rndA = new Float32Array(n); rndB = new Float32Array(n); rndC = new Float32Array(n);
   for (let gy = 0; gy < rows; gy++) for (let gx = 0; gx < cols; gx++) {
     const i = gy * cols + gx;
-    rndA[i] = Math.random() * 0.6 + (gy / rows) * 0.4;
+    rndA[i] = 0.1 + Math.random() * 0.9;
     rndB[i] = Math.random() - 0.5;
     rndC[i] = Math.random() - 0.5;
   }
@@ -385,7 +437,7 @@ async function startCamera() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } },
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
   });
   video.srcObject = stream;
   await video.play();
@@ -423,86 +475,154 @@ function initRenderer() {
   setupScene3();
 }
 
-// ---------- Fondo aprendido (GPU) ----------
-function updatePlate() {
-  // Exposición antes de aprender este frame (compara vivo vs. guardado en el fondo visible)
-  if (framesSeen > WARMUP_FRAMES && (statsTick++ % 4) === 0) measureExposure();
-  learnMat.uniforms.uVideo.value = videoTex;
-  learnMat.uniforms.uMask.value = maskTex;
-  learnMat.uniforms.uInvG.value.set(1 / G.x, 1 / G.y, 1 / G.z);
-  // Sin nadie en cuadro (varios frames seguidos) se aprende casi de golpe: es el momento de
-  // capturar el fondo limpio. Con alguien, despacio: si el detector tarda un instante en verte
-  // al entrar, tu figura no se queda grabada en el fondo.
-  emptyFrames = maskMax < 0.2 ? emptyFrames + 1 : 0;
-  learnMat.uniforms.uRate.value = emptyFrames > 8 ? 0.9 : 0.3;
-  if (framesSeen > WARMUP_FRAMES) pass(learnMat, plateRT);
-
-  // Push: promedios cada vez más pequeños de lo que sí se conoce
-  let src = plateRT;
-  for (const rt of downRTs) {
-    downMat.uniforms.uSrc.value = src.texture;
-    pass(downMat, rt);
-    src = rt;
-  }
-  // Pull: desde el más pequeño hacia arriba, rellenando solo los huecos
-  const last = downRTs.length - 1;
-  for (let i = last - 1; i >= 0; i--) {
-    const coarse = i === last - 1 ? downRTs[last] : upRTs[i + 1];
-    pullMat.uniforms.uFine.value = downRTs[i].texture;
-    pullMat.uniforms.uCoarse.value = coarse.texture;
-    pullMat.uniforms.uNormCoarse.value = i === last - 1 ? 1 : 0;
-    pullMat.uniforms.uCoarseTexel.value.set(1 / coarse.width, 1 / coarse.height);
-    pass(pullMat, upRTs[i]);
-  }
-  pullMat.uniforms.uFine.value = plateRT.texture;
-  pullMat.uniforms.uCoarse.value = (last >= 1 ? upRTs[0] : downRTs[0]).texture;
-  pullMat.uniforms.uNormCoarse.value = last >= 1 ? 0 : 1;
-  pullMat.uniforms.uCoarseTexel.value.set(1 / downRTs[0].width, 1 / downRTs[0].height);
-  pass(pullMat, fillRT);
-  renderer.setRenderTarget(null);
+// ---------- Fondo guardado ----------
+const setMat = (u, m) => u.value.set(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+const diag = (x, y) => new Float64Array([x, 0, 0, 0, y, 0, 0, 0, 1]);
+function uploadGrid(tex, src, k, flow, axis, size) {          // rgb: luz o color · a: corrimiento de la zona (fracción del cuadro)
+  const d = tex.image.data, half = THREE.DataUtils.toHalfFloat;
+  for (let i = 0, j = 0, f = axis; i < src.length; i += 3, j += 4, f += 2) { d[j] = half(src[i] * k); d[j + 1] = half(src[i + 1] * k); d[j + 2] = half(src[i + 2] * k); d[j + 3] = half(flow[f] / size); }
+  tex.needsUpdate = true;
 }
 
-const statsBufA = new Uint8Array(32 * 18 * 4), statsBufB = new Uint8Array(32 * 18 * 4), statsBufC = new Uint8Array(32 * 18 * 4);
-function measureExposure() {
-  statsMat.uniforms.uVideo.value = videoTex;
-  statsMat.uniforms.uMask.value = maskTex;
-  statsMat.uniforms.uPlate.value = plateRT.texture;
-  statsMat.uniforms.uMode.value = 0; pass(statsMat, statsLiveRT);
-  statsMat.uniforms.uMode.value = 1; pass(statsMat, statsPlateRT);
-  renderer.readRenderTargetPixels(statsLiveRT, 0, 0, 32, 18, statsBufA);
-  renderer.readRenderTargetPixels(statsPlateRT, 0, 0, 32, 18, statsBufB);
-  statsMat.uniforms.uMode.value = 2; pass(statsMat, statsCovRT);
-  renderer.readRenderTargetPixels(statsCovRT, 0, 0, 32, 18, statsBufC);
-  let cov = 0;
-  for (let i = 0; i < statsBufC.length; i += 4) cov += statsBufC[i];
-  coverage = cov / (255 * 32 * 18);
-  let lr = 0, lg = 0, lb = 0, pr = 0, pg = 0, pb = 0, wsum = 0;
-  for (let i = 0; i < statsBufA.length; i += 4) {
-    lr += statsBufA[i]; lg += statsBufA[i + 1]; lb += statsBufA[i + 2]; wsum += statsBufA[i + 3];
-    pr += statsBufB[i]; pg += statsBufB[i + 1]; pb += statsBufB[i + 2];
+// Un cuadro nuevo de la cámara: ubicarlo en el lienzo, medir la luz y guardar lo que se ve del fondo
+function updatePlate() {
+  tracker.update(gray, blocked, nobody);
+  // Se perdió la referencia o la escena es otra (te llevaste el teléfono a otro lado): empezar de nuevo
+  badFrames = backdrop.mismatch > 0.55 ? badFrames + 1 : 0;
+  if (tracker.lost > 45 || badFrames > 40) { clearPlate(); tracker.update(gray, blocked, nobody); }
+  recenter();
+  const H = tracker.out, learn = framesSeen > WARMUP_FRAMES && tracker.ok;
+  const box = backdrop.update(px, tracker.image, distNow, H, { learn, speed: tracker.speed, nobody, still: tracker.locked });
+  const { tw, th } = backdrop, P2F = mul3(diag(1 / seg.width, 1 / seg.height), mul3(backdrop.texelToFrame(H), diag(tw, th)));
+  setMat(learnMat.uniforms.uP2F, P2F); setMat(compMat.uniforms.uF2P, inv3(P2F));
+  uploadGrid(gainTex, backdrop.gain, 1, backdrop.flow, 0, seg.width); uploadGrid(softTex, backdrop.soft, 1 / 255, backdrop.flow, 1, seg.height);
+  for (const m of videoMats) m.uniforms.uCurve.value = backdrop.curve;
+  knownTex.image.data = backdrop.known; knownTex.needsUpdate = true;
+  if (learn) {
+    rateTex.needsUpdate = true;
+    learnMat.uniforms.uVideo.value = videoTex; learnMat.uniforms.uRate.value = rateTex; learnMat.uniforms.uGain.value = gainTex; learnMat.uniforms.uSoft.value = softTex;
+    const kx = PW / tw, ky = PH / th;                      // solo la parte del lienzo que se ve ahora
+    plateRT.scissorTest = true;
+    plateRT.scissor.set(Math.floor(box.x0 * kx), Math.floor(PH - box.y1 * ky), Math.ceil((box.x1 - box.x0) * kx) + 1, Math.ceil((box.y1 - box.y0) * ky) + 1);
+    pass(learnMat, plateRT);
   }
-  if (wsum < 255 * 40 || pr < 500 || pg < 500 || pb < 500) return; // muy poco fondo visible para medir
-  // live ≈ fondo * G  →  G = live / fondo. Zona muerta y suavizado: sin parpadeos ni deriva
-  const upd = (cur, target) => {
-    const t = Math.min(2.5, Math.max(0.4, target));
-    return Math.abs(t / cur - 1) < 0.012 ? cur : cur + (t - cur) * 0.35;
-  };
-  G.set(upd(G.x, lr / pr), upd(G.y, lg / pg), upd(G.z, lb / pb));
+  if (synthFrames > 0) drawFill(--synthFrames ? 0.2 : 1);  // el relleno entra con una transición, sin saltos
+  renderer.setRenderTarget(null);
+}
+function drawFill(mix) {
+  synthMat.uniforms.uPlate.value = plateRT.texture; synthMat.uniforms.uOff.value = offTex; synthMat.uniforms.uTone.value = toneTex;
+  synthMat.uniforms.uMix.value = mix;
+  pass(synthMat, synthRT);
+}
+function finishFill() { if (synthFrames > 0) { synthFrames = 0; drawFill(1); renderer.setRenderTarget(null); } }
+
+// Si la vista se sale del lienzo, se mueve el lienzo (todo lo ya visto se conserva)
+function recenter() {
+  const { win, w, h } = backdrop, I = inv3(tracker.out), c = [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => { const q = I[6] * x + I[7] * y + I[8]; return [(I[0] * x + I[1] * y + I[2]) / q, (I[3] * x + I[4] * y + I[5]) / q]; });
+  if (c.every(([x, y]) => x > win.x && y > win.y && x < win.x + win.w && y < win.y + win.h)) return;
+  let area = 0; for (let i = 0; i < 4; i++) { const a = c[i], b = c[(i + 1) % 4]; area += (a[0] * b[1] - b[0] * a[1]) / 2; }
+  const k = Math.sqrt(Math.abs(area) / (w * h)), tilt = Math.abs(Math.atan2(c[1][1] - c[0][1], c[1][0] - c[0][0]));
+  let T = tracker.out;                                     // giro o zoom grandes: la vista actual es el nuevo origen
+  if (k > 0.85 && k < 1.18 && tilt < 0.2) {                // solo desplazamiento: en píxeles enteros, sin pérdida
+    const ux = win.w / PW, uy = win.h / PH, dx = (c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4 - w / 2, dy = (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4 - h / 2;
+    T = new Float64Array([1, 0, -Math.round(dx / ux) * ux, 0, 1, -Math.round(dy / uy) * uy, 0, 0, 1]);
+  }
+  finishFill(); tracker.rebase(T);
+  const { tw, th } = backdrop, M = backdrop.rebase(T);
+  setMat(moveMat.uniforms.uMove, mul3(diag(1 / tw, 1 / th), mul3(M, diag(tw, th))));
+  const move = (rt) => { const to = makeRT(PW, PH, rt.texture.type); moveMat.uniforms.uSrc.value = rt.texture; pass(moveMat, to); rt.dispose(); return to; };
+  plateRT = move(plateRT); synthRT = move(synthRT);
+  fillEpoch++; fillBusy = false;                           // lo que venga calculado ya no corresponde
+}
+
+// ---------- Relleno de lo que nunca se vio ----------
+function startFiller() {
+  if (filler) return;
+  try {
+    filler = new Worker(new URL("./fill.js?v=8", import.meta.url), { type: "module" });
+    filler.onerror = (e) => { console.warn("Relleno no disponible", e.message); filler = null; };
+    filler.onmessage = ({ data }) => {
+      if (data.id !== fillEpoch) return;
+      fillBusy = false;
+      if (!data.x) return;
+      finishFill();                                        // si el anterior seguía entrando, se termina primero
+      backdrop.applyFill(data, offTex.image.data, toneTex.image.data);
+      offTex.needsUpdate = toneTex.needsUpdate = true; synthFrames = 18;
+    };
+  } catch (e) { console.warn("Relleno no disponible", e); filler = null; }
+}
+function requestFill(now) {
+  if (!filler || fillBusy || !dissolveStart || framesSeen <= WARMUP_FRAMES + 20 || now - fillLast < 700) return;
+  // Falta rellenar algo detrás del cuerpo, o ya se conoce bastante más que la última vez y conviene rehacerlo
+  const redo = backdrop.seenBody < 0.985 && backdrop.seenBody - fillSeen > (dissolveProgress(now) > 1 ? 0.3 : 0.15);
+  if (backdrop.missing < 0.004 && !redo) return;
+  const job = backdrop.fillJob(tracker.out, redo); if (!job || job.miss < 20) return;
+  fillBusy = true; fillLast = now; fillSeen = backdrop.seenBody;
+  filler.postMessage({ id: fillEpoch, ...job }, [job.rgb.buffer, job.known.buffer, job.want.buffer, job.clear.buffer]);
+}
+
+// Grano de la cámara: se mide en un trozo liso del fondo para que lo reemplazado se vea igual de "vivo"
+function measureNoise() {
+  const sw = seg.width, sh = seg.height, N = grain.width;
+  for (let t = 0; t < 5; t++) {
+    const x = (Math.random() * sw) | 0, y = (Math.random() * sh) | 0; if (distNow[y * sw + x] < 12) continue;
+    const vx = crop.x + Math.min(crop.w - N, (x / sw) * crop.w), vy = crop.y + Math.min(crop.h - N, (y / sh) * crop.h);
+    grainCtx.drawImage(frameCanvas, vx | 0, vy | 0, N, N, 0, 0, N, N);
+    const d = grainCtx.getImageData(0, 0, N, N).data, L = (i, j) => { const o = (j * N + i) * 4; return d[o] * 0.299 + d[o + 1] * 0.587 + d[o + 2] * 0.114; };
+    let q = 0;
+    for (let j = 1; j < N - 1; j += 2) for (let i = 1; i < N - 1; i += 2) q += Math.abs(4 * L(i, j) - 2 * (L(i - 1, j) + L(i + 1, j) + L(i, j - 1) + L(i, j + 1)) + L(i - 1, j - 1) + L(i + 1, j - 1) + L(i - 1, j + 1) + L(i + 1, j + 1));
+    const e = Math.min(8, q * 1.2533 / (6 * ((N - 2) / 2) ** 2));
+    noise += (e - noise) * (e < noise ? 0.5 : 0.06);
+    return;
+  }
+}
+
+// ---------- Cuándo empezar: primero hay que conseguir el fondo real ----------
+const waitTime = () => (backdrop.seenBody > 0.85 ? WAIT_MS / 3 : WAIT_MS);
+function updateEffect(now) {
+  if (person) { goneSince = 0; if (!bodySince) bodySince = now; } else if (!goneSince) goneSince = now;
+  if (goneSince && now - goneSince > 700) {
+    bodySince = 0;                                         // te fuiste antes de que empezara: se espera a que vuelvas
+    if (dissolveStart && now < dissolveStart + HOLD_MS) dissolveStart = 0;
+  }
+  const waited = bodySince ? now - bodySince : 0;
+  if (dissolveStart || waited < 600 || framesSeen <= WARMUP_FRAMES) return;
+  // Si ya llevas un rato viéndote en código no hace falta esperar otros 3 segundos
+  if (backdrop.seenBody >= READY || skipWait || waited > waitTime()) dissolveStart = now - Math.min(HOLD_MS - 1000, waited);
+}
+
+function updateGuide(now) {
+  const show = !dissolveStart && framesSeen > WARMUP_FRAMES;
+  if (guide.box.hidden === show) guide.box.hidden = !show;
+  if (!show) return;
+  const someone = bodySince > 0, seen = someone ? backdrop.seenBody : backdrop.seenView, ready = seen >= READY;
+  const text = !someone ? (ready ? "✓ Fondo guardado. Ya puedes entrar." : "Guardando el fondo…")
+    : "Sal del cuadro un momento o mueve el teléfono hacia los lados: así guardo lo que hay detrás de ti.";
+  if (guide.text.textContent !== text) guide.text.textContent = text;
+  guide.box.classList.toggle("ok", !someone && ready);
+  guide.bar.style.width = Math.min(100, Math.round(seen / READY * 100)) + "%";
+  if (guide.skip.hidden === someone) guide.skip.hidden = !someone;
+  if (someone) {
+    const label = `Seguir así (${Math.max(0, Math.ceil((waitTime() - (now - bodySince)) / 1000))})`;
+    if (guide.skip.textContent !== label) guide.skip.textContent = label;
+  }
 }
 
 // ---------- Bucle principal ----------
-let fpsFrames = 0, fpsT = performance.now(), wantShot = false;
+let fpsFrames = 0, fpsT = performance.now(), guideT = 0, wantShot = false;
 
 function frame(now) {
   requestAnimationFrame(frame);
   if (video.readyState < 2) return;
   const mirror = facing === "user";
   const sw = seg.width, sh = seg.height;
-  const prog = dissolveProgress(now);
-  const finished = prog >= 1 + FADE_WIN;
-  for (const m of [learnMat, statsMat, compMat]) m.uniforms.uMirror.value = mirror ? 1 : 0;
+  const prog = dissolveProgress(now), part = prog / (1 + FADE_WIN);   // 0 → 1 en lo que dura el efecto
+  const finished = part >= 1;
+  // Tu cuerpo se vuelve transparente entero y parejo, como un vidrio que se aclara
+  const f0 = Math.min(1, part / BODY_FADE), bodyFade = f0 * f0 * (3 - 2 * f0);
+  for (const m of videoMats) m.uniforms.uMirror.value = mirror ? 1 : 0;
 
-  // 1) Frame pequeño de la cámara + segmentación
+  // 1) Cuadro nuevo de la cámara: segmentar, ubicar la cámara y actualizar el fondo
   const newFrame = video.currentTime !== lastVideoTime;
   if (newFrame) {
     lastVideoTime = video.currentTime;
@@ -513,10 +633,15 @@ function frame(now) {
     }
     frameCtx.drawImage(video, 0, 0);
     videoTex.needsUpdate = true;
-    segCtx.save();
-    if (mirror) { segCtx.translate(sw, 0); segCtx.scale(-1, 1); }
-    segCtx.drawImage(frameCanvas, crop.x, crop.y, crop.w, crop.h, 0, 0, sw, sh);
-    segCtx.restore();
+    // Reducir a la mitad cuantas veces haga falta y luego al tamaño final
+    let from = halfA;
+    ctxA.save();
+    if (mirror) { ctxA.translate(halfA.width, 0); ctxA.scale(-1, 1); }
+    ctxA.drawImage(frameCanvas, crop.x, crop.y, crop.w, crop.h, 0, 0, halfA.width, halfA.height);
+    ctxA.restore();
+    if (halfB.width >= sw) { ctxB.drawImage(halfA, 0, 0, halfB.width, halfB.height); from = halfB; }
+    segCtx.drawImage(from, 0, 0, sw, sh);
+    px = segCtx.getImageData(0, 0, sw, sh).data;
 
     segmenter.segmentForVideo(seg, now, (res) => {
       const m = res.confidenceMasks && res.confidenceMasks[0];
@@ -529,31 +654,35 @@ function frame(now) {
       }
     });
 
-    // m1: borde justo · m2: un poco más amplio (fondo limpio) · m3: amplio (zona a borrar)
-    dilate(mask, m1, sw, sh); dilate(m1, m2, sw, sh); dilate(m2, m3, sw, sh);
-    let mx = 0;
+    let mid = 0, sure = 0;
     for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
-      const v = mask[i];
-      if (v > mx) mx = v;
-      const u = Math.min(1, Math.max(0, (m3[i] - 0.12) / 0.5));
-      maskData[j] = v * 255;
-      maskData[j + 1] = u * u * (3 - 2 * u) * 255;
-      maskData[j + 2] = Math.max(0, 1 - m2[i] * 4) * 255;
-      maskData[j + 3] = 255;
+      const v = mask[i], u = hold[i] * 0.94;
+      if (v > 0.5) { mid++; if (v > 0.9) sure++; }
+      hold[i] = v > u ? v : u;
+      gray[i] = px[j] * 0.299 + px[j + 1] * 0.587 + px[j + 2] * 0.114;
     }
-    maskMax = mx;
+    // El modelo casi siempre ve "algo" pequeño en los muebles: se decide por cuánto ocupa y qué tan seguro está
+    person = mid > mask.length * 0.025 && sure > mask.length * 0.005;
+    nobody = mid < mask.length * 0.02 && sure < mask.length * 0.001;
+    if (nobody) { distNow.fill(99); distHold.fill(NEAR); }       // lo que quede son falsos positivos
+    else { distanceTo(mask, 0.35, distNow, sw, sh); distanceTo(hold, 0.35, distHold, sw, sh, NEAR); }
+    for (let i = 0, j = 0; i < mask.length; i++, j += 4) {
+      const d = distNow[i], z = d <= 3 ? 1 : d >= 6 ? 0 : (6 - d) / 3;
+      blocked[i] = d < 5 ? 1 : 0;
+      maskData[j] = nobody ? 0 : mask[i] * 255;
+      maskData[j + 1] = z * z * (3 - 2 * z) * 255;
+      maskData[j + 3] = Math.max(0, 1 - distHold[i] / NEAR) * 255;
+    }
     maskTex.needsUpdate = true;
-    px = segCtx.getImageData(0, 0, sw, sh).data;
     updatePlate();
+    updateEffect(now);
+    requestFill(now);
+    if (framesSeen % 30 === 20) measureNoise();
   }
   if (px.length !== sw * sh * 4) return;
 
-  // Progreso de desintegración por celda (0 intacto → 1 desaparecido)
-  for (let i = 0, j = 0; i < kCell.length; i++, j += 4) {
-    const k = prog <= rndA[i] ? 0 : Math.min(1, (prog - rndA[i]) / FADE_WIN);
-    kCell[i] = k; kData[j] = k * 255;
-  }
-  kTex.needsUpdate = true;
+  // Cada letra se va por su cuenta (0 intacta → 1 desaparecida)
+  for (let i = 0; i < kCell.length; i++) kCell[i] = prog <= rndA[i] ? 0 : Math.min(1, (prog - rndA[i]) / FADE_WIN);
 
   if (now - lastShuffle > SHUFFLE_MS) { shuffle(); lastShuffle = now; }
 
@@ -567,7 +696,7 @@ function frame(now) {
   const counts = new Int32Array(glyphMeshes.length);
   let total = 0, sumX = 0, sumY = 0;
 
-  for (let gy = 0; gy < rows && total < MAX_GLYPHS; gy++) {
+  for (let gy = 0; gy < rows && total < MAX_GLYPHS && !nobody; gy++) {
     const y0 = gy * cell + half;
     const ripple = Math.sin(t * 2.2 + gy * 0.22) * cell * 0.5 * dk;
     for (let gx = 0; gx < cols; gx++) {
@@ -615,29 +744,27 @@ function frame(now) {
     mesh.count = counts[g];
     if (counts[g]) { mesh.instanceMatrix.needsUpdate = true; mesh.instanceColor.needsUpdate = true; }
   }
-  if (!dissolveStart && total > 80) dissolveStart = now;
   if (total > 0) { pivotX += (sumX / total - pivotX) * 0.15; pivotY += (sumY / total - pivotY) * 0.15; }
   // Todo el cuerpo gira suave alrededor de su centro (se ven los costados de las letras)
   group.position.set(pivotX - W / 2, H / 2 - pivotY, 0);
   group.rotation.set(Math.sin(t * 0.43) * 0.25 * spin, Math.sin(t * 0.7) * 0.5 * spin, 0);
-  // La sombra cae justo detrás de las letras y se apaga mientras se deshacen:
-  // así no quedan manchas oscuras que delaten tu figura
+  // La sombra cae justo detrás de las letras y se va junto con el cuerpo: así no queda ninguna mancha
   shadowPlane.position.set(0, 0, -relief * 0.45 - cell);
-  shadowPlane.material.opacity = 0.32 * Math.max(0, 1 - prog * 2.2);
+  shadowPlane.material.opacity = 0.32 * (1 - bodyFade);
+  shadowPlane.visible = bodyFade < 1;
   // La luz principal se mueve un poco: los reflejos corren por las letras
   keyLight.position.x = -W * 0.35 + Math.sin(t * 0.5) * W * 0.15;
   keyLight.target.position.set(pivotX - W / 2, H / 2 - pivotY, 0);
   rimLight.target.position.copy(keyLight.target.position);
 
-  // 3) Pantalla: fondo (video + borrado) y encima las letras 3D
-  compMat.uniforms.uVideo.value = videoTex;
-  compMat.uniforms.uMask.value = maskTex;
-  compMat.uniforms.uFill.value = fillRT.texture;
-  compMat.uniforms.uK.value = kTex;
-  compMat.uniforms.uTime.value = t;
-  compMat.uniforms.uSilOn.value = finished ? 0 : 1;
-  compMat.uniforms.uGlass.value = ui.finish.value === "glass" ? 1 : 0;
-  compMat.uniforms.uHasFill.value = framesSeen > WARMUP_FRAMES ? 1 : 0;
+  // 3) Pantalla: la cámara (con el fondo real donde estás tú) y encima las letras 3D
+  const u = compMat.uniforms;
+  u.uVideo.value = videoTex; u.uMask.value = maskTex; u.uPlate.value = plateRT.texture; u.uSynth.value = synthRT.texture;
+  u.uSoft.value = softTex; u.uGain.value = gainTex; u.uKnown.value = knownTex;
+  u.uTime.value = t; u.uFade.value = bodyFade; u.uSil.value = finished ? 0 : 1;
+  u.uGlass.value = ui.finish.value === "glass" ? 1 : 0;
+  u.uHasPlate.value = framesSeen > WARMUP_FRAMES ? 1 : 0;
+  u.uNoise.value = noise / 255 / 0.577;
   renderer.setRenderTarget(null);
   renderer.setClearColor(0x000000, 1);
   renderer.clear();
@@ -651,29 +778,14 @@ function frame(now) {
 
   if (finished) $("again").hidden = false;
   fpsFrames++;
+  if (now - guideT > 150) { guideT = now; updateGuide(now); }
   if (now - fpsT > 500) {
     const fps = Math.round(fpsFrames * 1000 / (now - fpsT));
     ui.fps.textContent = finished ? `${fps} fps · el código y tu cuerpo se deshicieron` : `${fps} fps · ${total} letras 3D`;
-    const pct = Math.round(coverage * 100);
-    ui.bg.textContent = `Fondo aprendido: ${pct}%` + (pct < 97 ? " · muévete o sal del cuadro un momento" : " ✓");
-    ui.bg.classList.toggle("ok", pct >= 97);
+    const pct = Math.min(100, Math.round(backdrop.seenBody * 100));
+    ui.bg.textContent = `Fondo real detrás de ti: ${pct}% visto` + (pct >= READY * 100 ? " ✓" : "");
+    ui.bg.classList.toggle("ok", pct >= READY * 100);
     fpsFrames = 0; fpsT = now;
-  }
-}
-
-// Dilatación 3x3 (máximo) de la máscara
-function dilate(src, dst, w, h) {
-  for (let y = 0; y < h; y++) {
-    const y0 = y > 0 ? y - 1 : 0, y1 = y < h - 1 ? y + 1 : y;
-    for (let x = 0; x < w; x++) {
-      const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : x;
-      let m = 0;
-      for (let yy = y0; yy <= y1; yy++) {
-        const r = yy * w;
-        for (let xx = x0; xx <= x1; xx++) { const v = src[r + xx]; if (v > m) m = v; }
-      }
-      dst[y * w + x] = m;
-    }
   }
 }
 
@@ -686,6 +798,7 @@ $("start").addEventListener("click", async () => {
     shuffle();
     try { initRenderer(); }
     catch (e) { throw new Error("Tu navegador no soporta WebGL, necesario para las letras 3D."); }
+    startFiller();
     await Promise.all([loadModel(), startCamera(), buildGlyphs()]);
     setPalette(ui.palette.value);
     layout();
@@ -703,7 +816,10 @@ $("start").addEventListener("click", async () => {
 });
 
 ui.cell.addEventListener("input", () => renderer && layoutGrid());
-$("again").addEventListener("click", () => { dissolveStart = 0; mask.fill(0); $("again").hidden = true; });
+function restart() { dissolveStart = 0; bodySince = 0; goneSince = 0; skipWait = false; $("again").hidden = true; }
+$("again").addEventListener("click", restart);
+$("relearn").addEventListener("click", () => { if (tracker) { clearPlate(); restart(); } });
+guide.skip.addEventListener("click", () => { skipWait = true; });
 ui.palette.addEventListener("change", () => glyphMat && setPalette(ui.palette.value));
 $("togglePanel").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
 $("flip").addEventListener("click", async () => { facing = facing === "user" ? "environment" : "user"; try { await startCamera(); } catch (e) { console.error(e); } });

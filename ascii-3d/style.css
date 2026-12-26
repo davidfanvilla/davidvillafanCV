@@ -3,7 +3,8 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); overflow: hidden;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 #video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
-#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+/* 100% y no 100vh: en iPhone 100vh cuenta lo que tapa la barra de Safari y la imagen sale estirada */
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 
 .intro { position: fixed; inset: 0; display: grid; place-items: center; padding: 16px;
   background: radial-gradient(circle at 50% 40%, #04232a 0%, #000 70%); z-index: 2; }
@@ -31,7 +32,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); o
 .panel.collapsed .panel__body { display: none; }
 .panel label { display: grid; gap: 4px; }
 .panel input[type=range] { width: 100%; accent-color: var(--accent); }
-.panel select { font: inherit; background: #021; color: var(--fg); border: 1px solid var(--accent); border-radius: 6px; padding: 4px; }
+.panel select { width: 100%; min-width: 0; font: inherit; background: #021; color: var(--fg); border: 1px solid var(--accent); border-radius: 6px; padding: 4px; }
 .panel__row { display: flex; flex-wrap: wrap; gap: 6px; }
 .panel__row .btn { flex: 1 1 auto; font-size: 12px; padding: 6px 8px; }
 .fps { margin: 0; opacity: .6; text-align: right; }
@@ -67,19 +68,19 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); o
     padding: 10px;
     gap: 8px;
     font-size: 12px;
-    grid-template-columns: 1fr 1fr;  /* dos columnas: ocupa menos alto */
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);  /* dos columnas iguales: ocupa menos alto y nada se corta */
   }
   .panel__body > .panel__row, .panel__body > .fps, .panel__body > #again { grid-column: 1 / -1; }
   .panel__row { gap: 5px; }
   .panel input[type=range] { height: 28px; }
   .panel__row .btn { flex: 1 1 45%; padding: 10px 6px; }
-  .rec-dot { top: max(10px, env(safe-area-inset-top)); left: max(10px, env(safe-area-inset-left)); }
+  .rec-dot { top: auto; bottom: max(18px, env(safe-area-inset-bottom)); left: max(14px, env(safe-area-inset-left)); }  /* arriba va la guía */
 }
 
 /* Pantallas muy bajas (iPhone en horizontal) */
 @media (max-height: 460px) and (pointer: coarse) {
   .panel { left: auto; }                 /* a un lado, no de lado a lado */
-  .panel__body { width: 320px; max-height: 68vh; grid-template-columns: 1fr 1fr; }
+  .panel__body { width: 320px; max-height: 68vh; }
 }
 
 /* La pantalla de inicio siempre debe poder verse y hacerse scroll (iPhone en horizontal) */
@@ -93,3 +94,19 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); o
 
 .bg-info { margin: 0; font-size: 12px; color: #ffcf6b; grid-column: 1 / -1; }
 .bg-info.ok { color: #6bffb0; }
+
+/* Guía para guardar el fondo: una tarjeta pequeña arriba, sin tapar la imagen */
+.guide { position: fixed; z-index: 3; top: max(12px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  width: min(340px, calc(100vw - 32px)); padding: 10px 14px; border-radius: 14px; text-align: center; font-size: 13px; line-height: 1.35;
+  background: rgba(0, 0, 0, .62); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border: 1px solid rgba(25, 246, 255, .4); }
+.guide[hidden] { display: none; }
+.guide p { margin: 0 0 8px; }
+.guide__track { height: 4px; border-radius: 4px; background: rgba(255, 255, 255, .18); overflow: hidden; }
+.guide__track i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+.guide .btn { margin-top: 8px; padding: 6px 14px; font-size: 12px; }
+.guide .btn[hidden] { display: none; }
+.guide.ok { border-color: #6bffb0; color: #6bffb0; }
+.guide.ok .guide__track i { background: #6bffb0; }
+@media (max-height: 460px) and (pointer: coarse) {   /* en horizontal, a la izquierda: a la derecha se abren los ajustes */
+  .guide { left: max(12px, env(safe-area-inset-left)); transform: none; }
+}
